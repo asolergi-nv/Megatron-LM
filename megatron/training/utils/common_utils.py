@@ -52,7 +52,7 @@ from megatron.core.utils import (
     to_local_if_dtensor,
     unwrap_model,
 )
-from megatron.training import get_adlr_autoresume, get_timers, get_train_state
+from megatron.training import get_adlr_autoresume, get_timers
 from megatron.training.global_vars import get_run_config
 
 
@@ -463,22 +463,13 @@ def print_params_min_max_norm(optimizer, iteration):
     print(string, flush=True)
 
 
-def check_adlr_autoresume_termination(iteration, model, optimizer, opt_param_scheduler):
-    """Check for autoresume signal and exit if it is received."""
-    from megatron.training.checkpointing import save_checkpoint
-
+def check_adlr_autoresume_termination(save):
+    """Use the run's normal checkpoint operation before requesting an ADLR restart."""
     autoresume = get_adlr_autoresume()
-    # Add barrier to ensure consistnecy.
     torch.distributed.barrier()
     if autoresume.termination_requested():
         if get_run_config().checkpoint.save:
-            save_checkpoint(
-                iteration,
-                model,
-                optimizer,
-                opt_param_scheduler,
-                get_train_state().num_floating_point_operations_so_far,
-            )
+            save()
         print_rank_0(">>> autoresume termination request found!")
         if torch.distributed.get_rank() == 0:
             autoresume.request_resume()

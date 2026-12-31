@@ -48,7 +48,6 @@ from megatron.training.argument_utils import (
     _triton_autotune_config_from_args,
     core_transformer_config_from_args,
 )
-from megatron.training.async_utils import init_persistent_async_worker
 from megatron.training.config import PretrainConfigContainer
 from megatron.training.global_vars import (
     get_run_config,
@@ -142,9 +141,6 @@ def initialize_megatron(
 
     # set logging level
     setup_logging()
-
-    if training and cfg.checkpoint.async_save and cfg.checkpoint.use_persistent_ckpt_worker:
-        init_persistent_async_worker(safe_get_rank(), 'forkserver')
 
     # init rerun state
     def state_save_func():

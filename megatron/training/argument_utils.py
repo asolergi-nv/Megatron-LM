@@ -930,20 +930,11 @@ def _model_config_kwargs_from_args(args: Namespace, model_config_cls: type) -> d
 
 
 def checkpoint_config_from_args(args: Namespace) -> CheckpointConfig:
-    """Build the checkpoint section from the argparse namespace.
-
-    One translation for the training container, the inference container and the parse-time base
-    load of ``--use-checkpoint-args``. The four ``--no-*`` flags and the two ``ckpt_fully_parallel_*``
-    dests are folded here; a namespace without them (an args-only entry point) keeps the field
-    defaults. The CLI alias wins over a same-named field when a namespace carries both.
-    """
+    """Map the four negative save/load switches to positive checkpoint policy fields."""
     kwargs = _default_config_from_args(CheckpointConfig, args, return_instance=False)
     for name in ("save_optim", "save_rng", "load_optim", "load_rng"):
         if hasattr(args, f"no_{name}"):
             kwargs[name] = not getattr(args, f"no_{name}")
-    for name in ("fully_parallel_save", "fully_parallel_load"):
-        if hasattr(args, f"ckpt_{name}"):
-            kwargs[name] = getattr(args, f"ckpt_{name}")
     return CheckpointConfig(**kwargs)
 
 
@@ -957,14 +948,12 @@ def project_checkpoint_policy(
     Used for the argument namespace persisted in a checkpoint, so that saved arguments describe
     the policy that produced the file; neither the live namespace nor the section is written.
 
-    This reverse projection exists for two reasons, and goes when they do: six argument dests
-    differ from their field names (the ``--no-*`` flags and the ``ckpt_fully_parallel_*`` dests),
-    and checkpoints still persist ``args``, which this loader (for checkpoints without a saved
-    section), older trees and Megatron-Bridge's compatibility reader consult.
+    Only local recovery and offline checkpoint tools still serialize arguments.
+    The native persistent checkpoint stores the training state directly.
     """
     missing = object()
     aliased_fields = frozenset(
-        ("save_optim", "save_rng", "load_optim", "load_rng", "fully_parallel_save", "fully_parallel_load")
+        ("save_optim", "save_rng", "load_optim", "load_rng")
     )
     unknown = set(overrides) - {item.name for item in fields(CheckpointConfig)}
     if unknown:
@@ -995,13 +984,6 @@ def project_checkpoint_policy(
                 setattr(projected, alias, not value)
         elif not hasattr(args, name) and value != defaults[name]:
             setattr(projected, alias, not value)
-    for name in ("fully_parallel_save", "fully_parallel_load"):
-        alias, value = f"ckpt_{name}", values[name]
-        if hasattr(args, alias):
-            if getattr(args, alias) != value:
-                setattr(projected, alias, value)
-        elif not hasattr(args, name) and value != defaults[name]:
-            setattr(projected, alias, value)
     use_dist_ckpt = values["ckpt_format"] != "torch"
     if getattr(args, "use_dist_ckpt", missing) != use_dist_ckpt:
         projected.use_dist_ckpt = use_dist_ckpt

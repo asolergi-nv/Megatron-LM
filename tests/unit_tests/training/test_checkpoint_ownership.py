@@ -9,12 +9,10 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from megatron.core.distributed import TorchFullyShardedDataParallelConfig
 from megatron.training import async_utils, global_vars, training
 from megatron.training.argument_utils import (
     checkpoint_config_from_args,
     inference_cfg_container_from_args,
-    pretrain_cfg_container_from_args,
     project_checkpoint_policy,
 )
 from megatron.training.arguments import parse_args, validate_args
@@ -22,7 +20,6 @@ from megatron.training.config import (
     CheckpointConfig,
     InferenceConfigContainer,
     InferenceSetupConfig,
-    RLConfig,
 )
 from megatron.training.utils import common_utils
 
@@ -32,10 +29,8 @@ MODEL_ARGV = (
 ).split()
 
 CLI_CASE = (
-    "--save /ckpt/out --save-interval 10 --save-retain-interval 20 --load /ckpt/in "
-    "--no-save-optim --no-load-rng --no-ckpt-fully-parallel-save --ckpt-fully-parallel-load "
-    "--dist-ckpt-workers 4 --override-ckpt-iteration 7 --ckpt-drop-redundant-extra-state "
-    "--async-save --use-persistent-ckpt-worker --dist-ckpt-strictness log_all"
+    "--save /ckpt/out --save-interval 10 --load /ckpt/in "
+    "--ckpt-format dcp --no-save-optim --no-load-rng --use-distributed-optimizer"
 ).split()
 
 
@@ -62,18 +57,9 @@ def test_cli_and_native_settings_match_without_aliasing():
     native = CheckpointConfig(
         save="/ckpt/out",
         save_interval=10,
-        save_retain_interval=20,
         load="/ckpt/in",
         save_optim=False,
         load_rng=False,
-        fully_parallel_save=False,
-        fully_parallel_load=True,
-        dist_ckpt_workers=4,
-        override_ckpt_iteration=7,
-        ckpt_drop_redundant_extra_state=True,
-        async_save=True,
-        use_persistent_ckpt_worker=True,
-        dist_ckpt_strictness="log_all",
     )
     assert asdict(config) == asdict(native)
     assert config.use_dist_ckpt is True
@@ -81,14 +67,6 @@ def test_cli_and_native_settings_match_without_aliasing():
     args.save = "/elsewhere"
     args.no_save_optim = False
     assert config.save == "/ckpt/out" and config.save_optim is False
-
-
-def test_the_deprecated_flags_are_inert_and_not_fields():
-    args = _validated("--use-dist-ckpt", "--dist-ckpt-format", "x", "--ckpt-fully-parallel-save")
-    config = checkpoint_config_from_args(args)
-    assert config == CheckpointConfig()
-    for name in ("use_dist_ckpt_deprecated", "dist_ckpt_format_deprecated"):
-        assert name not in asdict(config)
 
 
 @pytest.mark.parametrize("argv", [(), tuple(CLI_CASE)])
@@ -103,15 +81,11 @@ def test_projection_is_the_inverse_of_the_factory(argv):
         save="/other",
         save_optim=False,
         load_rng=False,
-        fully_parallel_save=False,
-        fully_parallel_load=True,
-        ckpt_format="torch",
-        dist_ckpt_workers=9,
     )
     projected = project_checkpoint_policy(args, other)
     assert checkpoint_config_from_args(projected) == other
     assert projected.no_save_optim is True and projected.no_load_rng is True
-    assert projected.ckpt_fully_parallel_save is False and projected.use_dist_ckpt is False
+    assert projected.ckpt_format == "dcp" and projected.use_dist_ckpt
     # The live namespace is never written.
     assert dict(vars(args)) == before
 
@@ -120,9 +94,9 @@ def test_a_sparse_namespace_keeps_the_field_defaults():
     config = checkpoint_config_from_args(Namespace(save="/s", save_interval=3))
     assert config == CheckpointConfig(save="/s", save_interval=3)
     aliased = checkpoint_config_from_args(
-        Namespace(save_optim=True, no_save_optim=True, ckpt_fully_parallel_save=False)
+        Namespace(save_optim=True, no_save_optim=True)
     )
-    assert aliased.save_optim is False and aliased.fully_parallel_save is False
+    assert aliased.save_optim is False
 
 
 @pytest.mark.parametrize(
@@ -132,8 +106,6 @@ def test_a_sparse_namespace_keeps_the_field_defaults():
         ("save_rng", "no_save_rng"),
         ("load_optim", "no_load_optim"),
         ("load_rng", "no_load_rng"),
-        ("fully_parallel_save", "ckpt_fully_parallel_save"),
-        ("fully_parallel_load", "ckpt_fully_parallel_load"),
     ],
 )
 @pytest.mark.parametrize("spelling", ["canonical", "alias", "both", "none"])
@@ -162,49 +134,14 @@ def test_projection_round_trips_every_spelling_of_the_aliased_fields(name, alias
 @pytest.mark.parametrize(
     "argv, match",
     [
-        (["--ckpt-convert-format", "torch"], None),
-        (["--ckpt-convert-format", "torch", "--ckpt-convert-save", "/c"], None),
         (["--save-interval", "-1"], "save_interval must be non-negative"),
-        (["--save-retain-interval", "20"], "requires a positive save_interval"),
-        (
-            ["--save", "/s", "--save-interval", "10", "--save-retain-interval", "15"],
-            "divisible by save_interval",
-        ),
         (
             ["--non-persistent-ckpt-type", "local", "--non-persistent-save-interval", "5"],
             "without specifying --local-ckpt-dir",
         ),
-        (["--load-main-params-from-ckpt"], "must be used with load_optim=False"),
-        (["--stream-ckpt-dequant", "--no-load-optim", "--finetune"], "inference-only load path"),
-        (
-            ["--stream-ckpt-dequant", "--no-load-optim", "--load-main-params-from-ckpt"],
-            "cannot be used with --load-main-params-from-ckpt",
-        ),
-        (
-            [
-                "--stream-ckpt-dequant",
-                "--no-load-optim",
-                "--ckpt-fully-parallel-load",
-                "--ckpt-fully-parallel-load-exchange-algo",
-                "gather_rounds",
-            ],
-            "only with",
-        ),
-        (["--override-ckpt-iteration", "3", "--finetune"], "Cannot override checkpoint iteration"),
         (["--replication"], "requires the value of --replication-jump"),
         (["--replication", "--replication-jump", "2"], "non_persistent_ckpt_type == 'local'"),
         (["--replication-jump", "2"], "without --replication"),
-        (["--async-save"], "requires --use-persistent-ckpt-worker"),
-        (
-            [
-                "--ckpt-pg-tensors-cache-path",
-                "/cache",
-                "--ckpt-fully-parallel-load-process-group",
-                "ep_dp",
-            ],
-            "requires --ckpt-fully-parallel-save-process-group",
-        ),
-        (["--verify-integrity", "--ckpt-format", "torch"], "only supported with torch_dist"),
     ],
 )
 def test_the_section_rejects_what_validate_args_rejected(argv, match):
@@ -225,8 +162,6 @@ def test_validation_accepts_what_validate_args_accepted():
     for argv in (
         [],
         CLI_CASE,
-        ["--async-save", "--use-persistent-ckpt-worker"],
-        ["--async-save", "--ckpt-format", "torch"],  # rejected by save_checkpoint, not here
         ["--replication-jump", "0"],  # a zero jump is not a jump
         ["--save", "/s"],
         ["--save", "/s", "--save-interval", "0"],
@@ -238,14 +173,10 @@ def test_validation_accepts_what_validate_args_accepted():
 
 def test_inference_defaults_apply_before_the_checkpoint_checks():
     defaults = {"no_load_optim": True, "no_load_rng": True}
-    args = _validated("--stream-ckpt-dequant", "--load", "/ckpt", defaults=defaults)
-    assert args.no_load_optim is True
+    args = _validated("--load", "/ckpt", defaults=defaults)
     cfg = inference_cfg_container_from_args(args, build_model_config=False)
     cfg.validate()
-    assert cfg.checkpoint.load_optim is False and cfg.checkpoint.stream_ckpt_dequant is True
-    without_defaults = _validated("--stream-ckpt-dequant", "--load", "/ckpt")
-    with pytest.raises(AssertionError, match="requires --no-load-optim"):
-        inference_cfg_container_from_args(without_defaults, build_model_config=False).validate()
+    assert not cfg.checkpoint.load_optim and not cfg.checkpoint.load_rng
 
 
 @pytest.mark.parametrize("supported", [False, True])
@@ -277,97 +208,22 @@ def test_construction_runs_no_checks():
         config.validate()
 
 
-@pytest.mark.parametrize(
-    "setup, match",
-    [
-        (
-            dict(ddp=TorchFullyShardedDataParallelConfig(), checkpoint=dict(ckpt_format="torch")),
-            "--use-torch-fsdp2 requires",
-        ),
-        (dict(checkpoint=dict(ckpt_format="torch_dcp")), "only tested with FSDP"),
-        (dict(ddp=dict(use_megatron_fsdp=True)), "Megatron-FSDP requires"),
-        (dict(checkpoint=dict(ckpt_format="fsdp_dtensor")), "only tested with Megatron FSDP"),
-        (
-            dict(
-                dist=dict(use_gloo_process_groups=False),
-                optimizer=dict(use_distributed_optimizer=True),
-                checkpoint=dict(ckpt_format="torch"),
-            ),
-            None,
-        ),
-        (
-            dict(
-                optimizer=dict(overlap_param_gather=True),
-                checkpoint=dict(save="/s", save_interval=1, save_params_interval=1),
-            ),
-            None,
-        ),
-    ],
-)
-def test_training_container_checks_the_format_against_its_other_sections(run_config, setup, match):
-    for section, values in setup.items():
-        if isinstance(values, dict):
-            for name, value in values.items():
-                setattr(getattr(run_config, section), name, value)
-        else:
-            setattr(run_config, section, values)
-    with pytest.raises(AssertionError, match=match):
-        run_config.validate()
+@pytest.mark.parametrize("format_name", ["torch", "torch_dist", "fsdp_dtensor", "torch_dcp"])
+def test_training_rejects_retired_formats(run_config, format_name):
+    run_config.checkpoint = CheckpointConfig(load="/ckpt", ckpt_format=format_name)
+    with pytest.raises(ValueError, match="native DCP"):
+        run_config._validate_checkpoint()
 
 
-@pytest.mark.parametrize("optimizer", ["adam", "sgd", "muon", "dist_muon"])
-def test_legacy_checkpoint_gloo_requirement_follows_optimizer_kind(run_config, optimizer):
-    run_config.optimizer.optimizer = optimizer
+def test_training_requires_distributed_adam(run_config):
+    run_config.checkpoint.save = "/ckpt"
+    run_config.optimizer.use_distributed_optimizer = False
+    with pytest.raises(ValueError, match="distributed Adam"):
+        run_config._validate_checkpoint()
     run_config.optimizer.use_distributed_optimizer = True
+    run_config.optimizer.optimizer = "adam"
     run_config.dist.use_gloo_process_groups = False
-    run_config.checkpoint.ckpt_format = "torch"
-
-    if optimizer in ("adam", "sgd"):
-        with pytest.raises(AssertionError):
-            run_config.validate()
-    else:
-        # The gloo rule lets the future layer-wise path through; the optimizer section then
-        # rejects the legacy torch format, which does not save the layer-wise state.
-        with pytest.raises(ValueError, match="--ckpt-format torch does not save"):
-            run_config.validate()
-        # Validation does not resolve the layer-wise path in place.
-        assert run_config.optimizer.optimizer == optimizer
-        assert run_config.optimizer.use_distributed_optimizer is True
-        assert run_config.optimizer.use_layer_wise_distributed_optimizer is False
-
-
-@pytest.mark.parametrize(
-    "optimizer, convert_format, save_optim, skip_train, rejected",
-    [
-        ("muon", "torch", True, False, True),
-        ("dist_muon", "torch", True, False, True),
-        # The sharded format saves the layer-wise state.
-        ("muon", "torch_dist", True, False, False),
-        # A model-only conversion, or one that builds no optimizer, saves no optimizer state.
-        ("muon", "torch", False, False, False),
-        ("muon", "torch", True, True, False),
-        # The standard DistributedOptimizer keeps its legacy parameter-state save.
-        ("adam", "torch", True, False, False),
-    ],
-)
-def test_torch_conversion_rejects_saving_layer_wise_optimizer_state(
-    run_config, optimizer, convert_format, save_optim, skip_train, rejected
-):
-    run_config.optimizer.optimizer = optimizer
-    run_config.optimizer.use_distributed_optimizer = True
-    run_config.checkpoint = CheckpointConfig(
-        load="/ckpt",
-        ckpt_convert_format=convert_format,
-        ckpt_convert_save="/converted",
-        save_optim=save_optim,
-    )
-    run_config.validation.skip_train = skip_train
-
-    if rejected:
-        with pytest.raises(ValueError, match="--ckpt-convert-format torch does not save"):
-            run_config.validate()
-    else:
-        run_config.validate()
+    run_config._validate_checkpoint()
 
 
 def test_inference_container_does_not_require_training_wrappers():
@@ -386,33 +242,15 @@ def warnings_log(monkeypatch):
 
 
 def _conversion():
-    return dict(ckpt_convert_format="torch", ckpt_convert_save="/converted", load="/ckpt")
+    return dict(ckpt_format="torch_dist", ckpt_convert_format="torch", ckpt_convert_save="/converted", load="/ckpt")
 
 
-@pytest.mark.parametrize("inference", [False, True])
-def test_finalize_derives_the_conversion_exit_flag_once(
-    monkeypatch, run_config, warnings_log, inference
-):
-    """The one derivation left on the section (a conversion run exits on a missing checkpoint)
-    runs at finalize on both containers; the training container adds the skip_train rule."""
-    if inference:
-        cfg = _inference_container(**_conversion())
-    else:
-        cfg = run_config
-        cfg.checkpoint = CheckpointConfig(**_conversion())
-        cfg.validation.skip_train = True
-        cfg.train.micro_batch_size = 1
-        monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", Namespace(batch_parallel_size=1))
+def test_inference_conversion_still_checks_for_input():
+    cfg = _inference_container(**_conversion())
     cfg.validate()
-    assert cfg.checkpoint.exit_on_missing_checkpoint is False and warnings_log == []
+    assert not cfg.checkpoint.exit_on_missing_checkpoint
     cfg.finalize()
-    checkpoint = cfg.checkpoint
-    assert checkpoint.exit_on_missing_checkpoint is True
-    assert checkpoint.load_optim is inference
-    assert len(warnings_log) == (0 if inference else 1)
-    # Already derived: a second finalize changes nothing and repeats no warning.
-    cfg.finalize()
-    assert len(warnings_log) == (0 if inference else 1)
+    assert cfg.checkpoint.exit_on_missing_checkpoint
 
 
 @pytest.mark.parametrize("skip", ["skip_train", "rl_skip_optimizer"])
@@ -446,35 +284,6 @@ def test_the_invalid_combinations_are_errors_not_flips(monkeypatch, run_config, 
     run_config.finalize()
     assert run_config.checkpoint.load_optim is False
     assert warnings_log == ['enabling --no-load-optim: the run builds no optimizer.']
-
-
-@pytest.mark.parametrize("cli", [False, True], ids=["native", "cli"])
-def test_a_run_without_an_optimizer_accepts_the_streaming_load(run_config, warnings_log, cli):
-    """--stream-ckpt-dequant requires load_optim off; it is left unset here. A rollout-only run is
-    rejected while it builds its optimizer and accepted under --rl-skip-optimizer: validate() checks
-    the load policy finalize() derives, which validate_args has already derived on the CLI."""
-
-    def container(**skips):
-        rl = dict(perform_rl_step=True, rl_rollout_only=True, **skips)
-        if cli:
-            flags = ["--" + name.replace("_", "-") for name in rl]
-            args = _validated("--stream-ckpt-dequant", "--train-iters", "10", *flags)
-            return pretrain_cfg_container_from_args(args)
-        run_config.checkpoint = CheckpointConfig(stream_ckpt_dequant=True)
-        run_config.rl = RLConfig(**rl)
-        run_config.train.micro_batch_size, run_config.train.train_iters = 1, 10
-        return run_config
-
-    with pytest.raises(AssertionError, match="requires --no-load-optim"):
-        container(rl_skip_trainer_logprobs=True).validate()
-    cfg = container(rl_skip_optimizer=True, rl_skip_trainer_logprobs=True)
-    before = asdict(cfg.checkpoint)
-    cfg.validate()
-    assert asdict(cfg.checkpoint) == before and cfg.checkpoint.load_optim is (not cli)
-    cfg.finalize()
-    cfg.finalize()
-    assert cfg.checkpoint.load_optim is False
-    assert len(warnings_log) == (0 if cli else 1)
 
 
 def test_set_global_variables_finalizes_an_inference_container(monkeypatch):
@@ -579,28 +388,18 @@ def test_autoresume_saves_only_when_the_section_has_a_save_directory(
     monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", args)
     autoresume = SimpleNamespace(termination_requested=lambda: True, request_resume=Mock())
     monkeypatch.setattr(common_utils, "get_adlr_autoresume", lambda: autoresume)
-    monkeypatch.setattr(
-        common_utils,
-        "get_train_state",
-        lambda: SimpleNamespace(num_floating_point_operations_so_far=456),
-    )
     monkeypatch.setattr(common_utils.torch.distributed, "barrier", Mock())
     monkeypatch.setattr(common_utils.torch.distributed, "get_rank", lambda: 0)
     save = Mock()
-    monkeypatch.setattr("megatron.training.checkpointing.save_checkpoint", save)
     with pytest.raises(SystemExit):
-        common_utils.check_adlr_autoresume_termination(3, [], None, None)
+        common_utils.check_adlr_autoresume_termination(save)
     assert save.called is section_saves
-    if section_saves:
-        # The save gets the run's FLOP count, which save_checkpoint requires.
-        assert save.call_args.args == (3, [], None, None, 456)
 
 
 def test_fault_tolerance_sees_the_finalized_checkpoint_policy(monkeypatch, run_config):
-    """pretrain() finalizes the container before fault tolerance captures the checkpoint policy
-    (save directory, async mode): the setup sees the derived values, here the conversion run's
-    exit flag."""
-    run_config.checkpoint = CheckpointConfig(save="/ckpt/out", **_conversion())
+    """Fault tolerance observes the synchronous checkpoint policy for this run."""
+    run_config.checkpoint = CheckpointConfig(save="/ckpt/out", exit_on_missing_checkpoint=True)
+    run_config.optimizer.use_distributed_optimizer = True
     run_config.train.micro_batch_size = 1
     monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", Namespace(batch_parallel_size=1))
     monkeypatch.setattr(run_config, "_validate_rl_config", lambda *a, **k: None)
@@ -620,47 +419,6 @@ def test_fault_tolerance_sees_the_finalized_checkpoint_policy(monkeypatch, run_c
     with patch("megatron.training.utils.warn_rank_0"), pytest.raises(StopAtFaultTolerance):
         training.pretrain(run_config, None, None, None)
     assert seen == [True] and run_config._finalized
-
-
-# ---- the cross-section rules reach every CLI entry point ----
-
-
-@pytest.mark.parametrize(
-    "argv, defaults, match",
-    [
-        (["--ckpt-format", "fsdp_dtensor"], None, "only tested with Megatron FSDP"),
-        # The inference entry points build a container without ddp or optimizer sections; the
-        # CLI check does not depend on which container the entry point builds.
-        (
-            ["--ckpt-format", "fsdp_dtensor"],
-            {"no_load_rng": True, "no_load_optim": True},
-            "only tested with Megatron FSDP",
-        ),
-        (["--ckpt-format", "torch_dcp"], None, "only tested with FSDP"),
-    ],
-)
-def test_validate_args_keeps_the_cross_section_checks_for_every_entry_point(argv, defaults, match):
-    with pytest.raises(AssertionError, match=match):
-        _validated(*argv, defaults=defaults)
-
-
-def test_the_cli_gloo_check_sees_the_rewritten_distributed_optimizer(monkeypatch):
-    """validate_args turns the distributed optimizer on for Megatron-FSDP v1 before it checks the
-    gloo-less optimizer rules, as on main; a check placed earlier would miss the rewrite."""
-    monkeypatch.delenv("CUDA_DEVICE_MAX_CONNECTIONS", raising=False)
-    argv = [
-        "--use-megatron-fsdp",
-        "--ckpt-format",
-        "fsdp_dtensor",
-        "--disable-gloo-process-groups",
-        "--dist-ckpt-optim-fully-reshardable",
-        "--distrib-optim-fully-reshardable-mem-efficient",
-    ]
-    with pytest.raises(AssertionError, match="fully-reshardable-mem-efficient requires Gloo"):
-        _validated(*argv)
-
-
-# ---- MSC is process-wide: the CLI applies it at parse time, a script through the same helper ----
 
 
 @pytest.fixture

@@ -141,6 +141,8 @@ class SafeDCPUnpickler(SafeUnpickler):
         {
             *SAFE_OBJECTS,
             ("pathlib", "PosixPath"),
+            # Python 3.13 defines the same concrete class in pathlib._local.
+            (PosixPath.__module__, "PosixPath"),
             # Newer torch versions record shard paths as ``PurePosixPath``.
             ("pathlib", "PurePosixPath"),
             # Multi-Storage Client writers record shard paths as ``MultiStoragePath``

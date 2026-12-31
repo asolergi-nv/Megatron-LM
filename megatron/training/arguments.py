@@ -13,11 +13,7 @@ import torch
 
 from megatron.core.config import set_experimental_flag
 from megatron.core.model_parallel_config import normalize_gtp_nccl_ub
-from megatron.core.optimizer.optimizer_config import (
-    LAYER_WISE_PARAM_LAYOUTS,
-    OptimizerConfig,
-    resolve_layer_wise_distributed_optimizer,
-)
+from megatron.core.optimizer.optimizer_config import LAYER_WISE_PARAM_LAYOUTS, OptimizerConfig
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.cuda_graph_config import (
     ALLOWED_INFERENCE_SCOPES,
@@ -102,18 +98,6 @@ def parse_and_validate_args(extra_args_provider=None, ignore_unknown_args=False,
     initialize runtime services explicitly after preparing their configuration.
     """
     args = parse_args(extra_args_provider, ignore_unknown_args)
-
-    if args.use_checkpoint_args or args_defaults.get("use_checkpoint_args", False):
-        from megatron.training.checkpointing import load_args_from_checkpoint
-
-        assert args.load is not None or args.pretrained_checkpoint is not None, "--use-checkpoint-args requires --load or --pretrained-checkpoint argument"
-        assert args.non_persistent_ckpt_type != "local", (
-            "--use-checkpoint-args is not supported with --non_persistent_ckpt_type=local. "
-            "Two-stage checkpoint loading is not implemented, and all arguments must be defined "
-            "before initializing LocalCheckpointManager."
-        )
-        load_args_from_checkpoint(args, load_arg='pretrained_checkpoint')
-        load_args_from_checkpoint(args)
 
     if args.yaml_cfg is not None:
         from megatron.training.yaml_arguments import validate_yaml
@@ -422,11 +406,6 @@ def tuple_type(x):
 
 def validate_args(args, defaults={}):
 
-    # Prep for checkpoint conversion. CheckpointConfig.validate() checks the prerequisites below;
-    # the legacy argument copy keeps the derived flag for its remaining readers.
-    if args.ckpt_convert_format is not None:
-        args.exit_on_missing_checkpoint = True
-
     # validate model config args from heterogeneous config (if provided).
     validate_model_config_args_from_heterogeneous_config(args)
 
@@ -462,8 +441,6 @@ def validate_args(args, defaults={}):
     # Normalize CLI CP once: downstream args/config consumers expect the full runtime group size.
     args.context_parallel_size *= args.gtp_remat_num_sequence_shards
     if args.gtp_remat_num_sequence_shards > 1:
-        if args.ckpt_format != "torch_dist":
-            raise ValueError("GTP sequence sharding requires --ckpt-format torch_dist")
         if args.use_torch_fsdp2 or args.use_megatron_fsdp:
             raise ValueError("GTP sequence sharding uses Megatron DDP, not FSDP")
         if args.use_tp_pp_dp_mapping:
@@ -926,8 +903,6 @@ def validate_args(args, defaults={}):
     if args.use_torch_fsdp2:
         assert is_torch_min_version("2.4.0"), \
             'FSDP2 requires PyTorch >= 2.4.0 with FSDP 2 support.'
-        assert args.ckpt_format in ('torch_dist', 'torch_dcp'), \
-            '--use-torch-fsdp2 requires --ckpt-format torch_dist or torch_dcp'
         assert args.pipeline_model_parallel_size == 1, \
             '--use-torch-fsdp2 is not supported with pipeline parallelism'
         assert args.expert_model_parallel_size == 1, \
@@ -1006,9 +981,6 @@ def validate_args(args, defaults={}):
         #       Please use `use_megatron_fsdp` instead, as all functionality will be migrated there.
         #       Future updates will drop support for `use_custom_fsdp` to avoid confusion.
         args.use_custom_fsdp = True
-
-        assert args.ckpt_format == "fsdp_dtensor", \
-            "Megatron-FSDP requires the `fsdp_dtensor` checkpointing format."
 
         if args.megatron_fsdp_version == 2:
             assert not args.use_distributed_optimizer, \
@@ -1429,20 +1401,6 @@ def validate_args(args, defaults={}):
             "would need per-buffer 1/gtp_remat scaling."
         )
 
-        assert args.ckpt_format in ('torch', 'torch_dist'), (
-            f"GTP supports only --ckpt-format 'torch' (legacy) or 'torch_dist', got "
-            f"'{args.ckpt_format}'."
-        )
-        assert not (
-            getattr(args, 'dist_ckpt_optim_fully_reshardable', False)
-            and getattr(args, 'distrib_optim_fully_reshardable_mem_efficient', False)
-        ), (
-            "GTP does not support the distributed-optimizer fully-reshardable + "
-            "mem-efficient checkpoint mode. Disable "
-            "--distrib-optim-fully-reshardable-mem-efficient (or "
-            "--dist-ckpt-optim-fully-reshardable)."
-        )
-
         # FP8 GTP with the mxfp8 recipe requires --fp8-param-gather: it keeps no bf16 weight and
         # relies on the optimizer maintaining the fp8 shard (the forward all-gathers fp8 and does
         # not re-quantize). Without fp8-param-gather the fp8 forward weight would never be updated.
@@ -1535,20 +1493,6 @@ def validate_args(args, defaults={}):
         args.moe_router_load_balancing_type = args.moe_router_load_balancing_type[0]
     if isinstance(args.moe_aux_loss_coeff, list) and len(args.moe_aux_loss_coeff) == 1:
         args.moe_aux_loss_coeff = args.moe_aux_loss_coeff[0]
-
-    # torch_dcp (torch.distributed.checkpoint) checkpointing format checks. The CLI checks the
-    # checkpoint format against the FSDP wrappers here, for every entry point whatever container
-    # it builds; the containers check the same pairings from their own sections.
-    if args.ckpt_format == "torch_dcp":
-        assert args.use_torch_fsdp2, "--ckpt-format torch_dcp is only tested with FSDP."
-        assert args.tensor_model_parallel_size <= 1, \
-            "--ckpt-format torch_dcp is not tested with megatron tensor parallelism."
-        assert args.pipeline_model_parallel_size <= 1, \
-            "--ckpt-format torch_dcp is not tested with megatron pipeline parallelism."
-
-    # fsdp_dtensor checkpointing format checks.
-    if args.ckpt_format == "fsdp_dtensor":
-        assert args.use_megatron_fsdp, "--ckpt-format fsdp_dtensor is only tested with Megatron FSDP."
 
     # --use-varlen-dataset: independent of --sft. Cannot be combined with --sft
     # because they are mutually-exclusive top-level dataset selectors that both
@@ -1665,12 +1609,8 @@ def validate_args(args, defaults={}):
     if args.optimizer not in ('sgd', 'adam'):
         assert not args.use_torch_fsdp2, "Emerging optimizer does not support Torch-FSDP2 for now."
         if args.use_megatron_fsdp:
-            # The Megatron-FSDP checks above already cover v2, Muon and fsdp_dtensor checkpoints.
             assert not args.muon_split_qkv, \
                 "MFSDP v2 Muon requires --muon-no-split-qkv."
-        else:
-            assert args.ckpt_format in ["torch", "torch_dist"], "Emerging optimizer supports torch and torch_dist checkpoint format."
-
         if getattr(args, 'muon_expert_tp_mode', None) is not None:
             # An explicit expert mode gives the routed MoE expert weights their own optimizer;
             # a model without experts has no expert bucket to route.
@@ -1678,32 +1618,6 @@ def validate_args(args, defaults={}):
                 "--muon-expert-tp-mode sets the mode of the routed MoE expert weights, but this "
                 "model has no experts (--num-experts). Drop the flag for "
                 "dense-only models (expert weights follow --muon-tp-mode)."
-            )
-
-    # Make sure all functionality that requires Gloo process groups is disabled.
-    if not args.use_gloo_process_groups:
-        _, use_layer_wise = resolve_layer_wise_distributed_optimizer(
-            args.optimizer,
-            args.use_distributed_optimizer,
-            getattr(args, 'use_layer_wise_distributed_optimizer', False),
-        )
-        if args.use_distributed_optimizer and args.optimizer in ('sgd', 'adam'):
-            # If using distributed optimizer, must use distributed checkpointing.
-            # Legacy checkpointing uses Gloo process groups to collect full distributed
-            # optimizer state in the CPU memory of DP rank 0.
-            assert args.use_dist_ckpt, (
-                '--use-distributed-optimizer without Gloo process groups requires a distributed '
-                'checkpoint format (--ckpt-format torch_dist, torch_dcp or fsdp_dtensor): the legacy '
-                'torch format gathers the optimizer state through Gloo.'
-            )
-
-        # LayerWise also builds a DistributedOptimizer for its non-matrix parameters.
-        if args.dist_ckpt_optim_fully_reshardable and (
-            args.use_distributed_optimizer or use_layer_wise
-        ):
-            assert not args.distrib_optim_fully_reshardable_mem_efficient, (
-                '--distrib-optim-fully-reshardable-mem-efficient requires Gloo process groups. '
-                'Drop --disable-gloo-process-groups.'
             )
 
     if args.fake_process_group:
@@ -1720,41 +1634,6 @@ def validate_args(args, defaults={}):
         # Disable gloo process groups for fake process group
         args.use_gloo_process_groups = False
         warn_rank_0('use_gloo_process_groups is set to False for fake process group.')
-
-    # Checkpointing
-    if args.ckpt_fully_parallel_save_deprecated and args.rank == 0:
-        print('--ckpt-fully-parallel-save flag is deprecated and has no effect.'
-              ' Use --no-ckpt-fully-parallel-save to disable parallel save.')
-    if (
-        args.use_dist_ckpt
-        and not args.ckpt_fully_parallel_save
-        and args.use_distributed_optimizer
-        and args.rank == 0
-    ):
-        print('Warning: With non-parallel ckpt save and DistributedOptimizer,'
-              ' it will be impossible to resume training with different parallelism.'
-              ' Consider removing flag --no-ckpt-fully-parallel-save.')
-    if args.use_dist_ckpt_deprecated and args.rank == 0:
-        print('--use-dist-ckpt is deprecated and has no effect.'
-              ' Use --ckpt-format to select the checkpoint format.')
-    if args.dist_ckpt_format_deprecated and args.rank == 0:
-        print('--dist-ckpt-format is deprecated and has no effect.'
-              ' Use --ckpt-format to select the checkpoint format.')
-
-    if args.use_dist_ckpt and args.ckpt_fully_parallel_load:
-        if args.ckpt_fully_parallel_load_exchange_algo != "broadcast":
-            warn_rank_0(
-                "Currently only the 'broadcast' exchange algorithm is supported for fully parallel load. "
-                "Other algorithms cannot guarantee numerical stability yet."
-            )
-
-    if args.stream_ckpt_dequant:
-        # The other --stream-ckpt-dequant rules live in CheckpointConfig.validate(); this one pairs
-        # it with the precision recipe, which is not config-owned yet.
-        assert args.fp8 is None or args.fp8_recipe != 'delayed', (
-            '--stream-ckpt-dequant does not support --fp8-recipe delayed (its scale is only '
-            'restored by load_state_dict); use tensorwise, mxfp8, blockwise or nvfp4.'
-        )
 
     if args.freeze_all_layers:
         if args.use_distributed_optimizer:
@@ -3010,9 +2889,11 @@ def _add_learning_rate_args(parser):
 
 
 def _add_checkpointing_args(parser):
-    from megatron.training.config import CheckpointConfig
+    from megatron.training.config.training_config import CheckpointOptions
 
-    ckpt_factory = ArgumentGroupFactory(CheckpointConfig, exclude=["most_recent_k", "save_optim", "save_rng", "load_optim", "load_rng"])
+    ckpt_factory = ArgumentGroupFactory(
+        CheckpointOptions, exclude=["save_optim", "save_rng", "load_optim", "load_rng"]
+    )
     group = ckpt_factory.build_group(parser, "checkpointing")
 
     group.add_argument('--no-save-optim', action='store_true', default=None,
@@ -3023,15 +2904,6 @@ def _add_checkpointing_args(parser):
                        help='Do not load optimizer when loading checkpoint.')
     group.add_argument('--no-load-rng', action='store_true', default=None,
                        help='Do not load rng state when loading checkpoint.')
-    group.add_argument('--use-dist-ckpt', action='store_true',
-                       dest='use_dist_ckpt_deprecated',
-                       help='Deprecated: see --ckpt-format.')
-    group.add_argument('--dist-ckpt-format',
-                       dest='dist_ckpt_format_deprecated',
-                       help='Deprecated: see --ckpt-format.')
-    group.add_argument('--ckpt-fully-parallel-save', action='store_true',
-                       dest='ckpt_fully_parallel_save_deprecated',
-                       help='Deprecated: see --no-ckpt-fully-parallel-save.')
     return parser
 
 

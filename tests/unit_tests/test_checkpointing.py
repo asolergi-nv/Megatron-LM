@@ -28,7 +28,6 @@ from megatron.core.transformer import MegatronModule, WideResidualConfig
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import is_torch_min_version
 from megatron.training import checkpointing
-from megatron.training.checkpoint_manager import CheckpointLoadContext, DefaultCheckpointManager
 from megatron.training.checkpointing import (
     CheckpointType,
     _build_sharded_state_dict_metadata,
@@ -1494,8 +1493,9 @@ def test_adapter_only_save_and_resume(
             new_model.requires_grad_(False)
             run_config.train.freeze_all_layers = True
             run_config.checkpoint.save = str(ckpt_dir / "frozen_output")
-        ctx = CheckpointLoadContext(
-            model=[new_model],
+        kwargs = dict(
+            ddp_model=[new_model],
+            pretrained_checkpoint=None,
             optimizer=None if fully_frozen else MockState({"optimizer": "dummy1"}),
             opt_param_scheduler=(
                 None if fully_frozen else MockState({"opt_param_scheduler": "dummy2"})
@@ -1506,7 +1506,7 @@ def test_adapter_only_save_and_resume(
         with mock.patch(
             "megatron.training.checkpointing.get_train_state", return_value=TrainState()
         ):
-            loaded_iter, loaded_flops = DefaultCheckpointManager(run_config.checkpoint).load(ctx)
+            loaded_iter, loaded_flops = load_checkpoint(**kwargs)
 
         assert (loaded_iter, loaded_flops) == (0 if fully_frozen else 123, 456)
         assert torch.equal(new_model.l.bias, model.l.bias)  # the adapter weight is restored

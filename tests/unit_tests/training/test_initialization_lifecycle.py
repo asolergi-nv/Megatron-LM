@@ -683,7 +683,7 @@ def test_bootstrap_rejects_registered_config_before_setting_args(monkeypatch, is
     initialize.assert_not_called()
 
 
-def test_parse_restores_checkpoint_args_before_validation_and_config(monkeypatch, isolated_globals):
+def test_parse_never_replaces_launch_recipe_with_checkpoint_args(monkeypatch, isolated_globals):
     from megatron.training import checkpointing
 
     args = Namespace(
@@ -698,24 +698,18 @@ def test_parse_restores_checkpoint_args_before_validation_and_config(monkeypatch
     events = []
     monkeypatch.setattr(arguments, "parse_args", Mock(return_value=args))
 
-    def restore(received_args, load_arg="load"):
-        assert received_args is args
-        events.append(load_arg)
-        if load_arg == "load":
-            received_args.padded_vocab_size = 512
-
     def validate(received_args, defaults):
-        assert received_args.padded_vocab_size == 512
+        assert received_args.padded_vocab_size is None
         events.append("validate")
 
-    monkeypatch.setattr(checkpointing, "load_args_from_checkpoint", restore)
+    monkeypatch.setattr(checkpointing, "load_args_from_checkpoint", Mock(side_effect=AssertionError))
     monkeypatch.setattr(arguments, "validate_args", validate)
     runtime = Mock()
     monkeypatch.setattr(global_vars, "initialize_runtime_services", runtime)
 
     assert arguments.parse_and_validate_args() is args
-    assert events == ["pretrained_checkpoint", "load", "validate"]
-    assert global_vars.get_args().padded_vocab_size == 512
+    assert events == ["validate"]
+    assert global_vars.get_args().padded_vocab_size is None
     runtime.assert_not_called()
 
 

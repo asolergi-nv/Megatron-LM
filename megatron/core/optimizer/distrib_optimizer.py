@@ -968,6 +968,31 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         param_range = self._get_model_param_range_map(param)["param"]
         return param_range.start, param_range.end
 
+    def local_checkpoint_tensors(
+        self, param: torch.nn.Parameter, *, include_optimizer: bool
+    ) -> Tuple[int, Dict[str, torch.Tensor]]:
+        """Return the local offset and FP32 views for one model parameter.
+
+        The offset is relative to the TP-local weight, independent of bucket
+        placement and inter-parameter padding. An empty dict means another DP
+        rank holds the entire weight. Query after Adam has allocated its slots
+        (or after restoring the parameter groups for a cold restart).
+        """
+        start, end = self._local_param_range(param)
+        if start == end:
+            return start, {}
+        tensors = self._get_main_param_and_optimizer_states(param)
+        if include_optimizer:
+            tensors.pop("step", None)  # Step is stored once with the optimizer group.
+            if tensors.keys() != {"param", "exp_avg", "exp_avg_sq"}:
+                raise ValueError("Expected an FP32 master and both initialized Adam moments")
+        else:
+            tensors = {"param": tensors["param"]}
+        for name, tensor in tensors.items():
+            if tensor.numel() != end - start or tensor.dtype != torch.float32:
+                raise ValueError(f"Expected {end - start} owned FP32 values for {name}")
+        return start, tensors
+
     def _configure_param_norm_constraints(self, param_norm_check: Optional[ParamNormCheck]) -> None:
         """Build the local plan and report setup errors to the factory check, if supplied."""
         # The check carries any caller-supplied recipe. Direct construction uses the config.
@@ -1342,7 +1367,8 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             tensors["param"] = tensors.pop("master_param")
         else:
             main_param = self.optimizer.param_groups[group_index]["params"][group_order]
-            optim_state = self.optimizer.state[main_param]
+            # A weights-only restore can precede Adam's lazy state initialization.
+            optim_state = self.optimizer.state.get(main_param, {})
             tensors = {"param": main_param}
             for k, v in optim_state.items():
                 if isinstance(v, torch.Tensor):

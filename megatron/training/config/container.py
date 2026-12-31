@@ -8,9 +8,13 @@ from dataclasses import fields as dataclass_fields
 from dataclasses import is_dataclass, replace
 from typing import Any, Mapping, Type, TypeVar
 
-from megatron.training.config.comm_overlap import CommOverlapConfig
-from megatron.training.config.mixed_precision import MixedPrecisionConfig, get_mixed_precision_config
 import torch
+
+from megatron.training.config.comm_overlap import CommOverlapConfig
+from megatron.training.config.mixed_precision import (
+    MixedPrecisionConfig,
+    get_mixed_precision_config,
+)
 
 try:
     import yaml
@@ -675,8 +679,8 @@ class PretrainConfigContainer(ConfigContainerBase):
                     "MIMO language-model world size must be divisible by its model parallel size"
                 )
         if sequence_shards > 1:
-            if self.checkpoint.ckpt_format != "torch_dist":
-                raise ValueError("GTP sequence sharding requires torch_dist checkpoints")
+            if self.checkpoint.save or self.checkpoint.load or self.checkpoint.pretrained_checkpoint:
+                raise ValueError("Native DCP does not yet support GTP sequence sharding")
             if isinstance(self.ddp, TorchFullyShardedDataParallelConfig) or self.ddp.use_megatron_fsdp:
                 raise ValueError("GTP sequence sharding uses Megatron DDP, not FSDP")
             if self.dist.use_tp_pp_dp_mapping:
@@ -696,19 +700,6 @@ class PretrainConfigContainer(ConfigContainerBase):
             use_torch_fsdp2=isinstance(self.ddp, TorchFullyShardedDataParallelConfig),
             ckpt_format=self.checkpoint.ckpt_format,
         )
-        # A conversion run saves its optimizer under --ckpt-convert-format, which the check above
-        # does not see. A skip_train run builds no optimizer, and --no-save-optim skips its state.
-        if (
-            self.checkpoint.ckpt_convert_format == "torch"
-            and self.checkpoint.save_optim
-            and not self.validation.skip_train
-            and effective_optim.uses_layer_wise_distributed_optimizer()
-        ):
-            raise ValueError(
-                "--ckpt-convert-format torch does not save the state of the DistributedOptimizer "
-                "that the LayerWise layouts chain next to the layer-wise optimizer. Use "
-                "--ckpt-convert-format torch_dist, or --no-save-optim to convert the model only."
-            )
         effective_optim.validate_model(
             moe_single_grouped_weight=transformer.moe_single_grouped_weight,
             virtual_pipeline_model_parallel_size=transformer.virtual_pipeline_model_parallel_size,
@@ -761,38 +752,23 @@ class PretrainConfigContainer(ConfigContainerBase):
             raise ValueError("Offline distillation requires cfg.data.dataset for cache identity.")
 
     def _validate_checkpoint(self) -> None:
-        """Check the checkpoint format and optimizer policy against the sections that own the
-        other side (ddp, dist, optimizer). Read-only; the CLI runs the same checks from the
-        arguments in ``validate_args``."""
-        checkpoint, ddp, dist = self.checkpoint, self.ddp, self.dist
-        if isinstance(ddp, TorchFullyShardedDataParallelConfig):
-            assert checkpoint.ckpt_format in ('torch_dist', 'torch_dcp'), \
-                '--use-torch-fsdp2 requires --ckpt-format torch_dist or torch_dcp'
-        if checkpoint.ckpt_format == "torch_dcp":
-            assert isinstance(ddp, TorchFullyShardedDataParallelConfig), "--ckpt-format torch_dcp is only tested with FSDP."
-        if ddp.use_megatron_fsdp:
-            assert checkpoint.ckpt_format == "fsdp_dtensor", \
-                "Megatron-FSDP requires the `fsdp_dtensor` checkpointing format."
-        if checkpoint.ckpt_format == "fsdp_dtensor":
-            assert ddp.use_megatron_fsdp, \
-                "--ckpt-format fsdp_dtensor is only tested with Megatron FSDP."
-        if (
-            not dist.use_gloo_process_groups
-            and self.optimizer.use_distributed_optimizer
-            and self.optimizer.optimizer in ("sgd", "adam")
-        ):
-            # Legacy checkpointing uses Gloo process groups to collect the full distributed
-            # optimizer state in the CPU memory of DP rank 0. Emerging optimizers resolve to
-            # the layer-wise path at finalize, which rejects the legacy torch format itself
-            # (OptimizerConfig.validate_run).
-            assert checkpoint.use_dist_ckpt, (
-                '--use-distributed-optimizer without Gloo process groups requires a distributed '
-                'checkpoint format (--ckpt-format torch_dist, torch_dcp or fsdp_dtensor): the legacy '
-                'torch format gathers the optimizer state through Gloo.'
-            )
-            if checkpoint.dist_ckpt_optim_fully_reshardable:
-                assert not checkpoint.distrib_optim_fully_reshardable_mem_efficient, \
-                    '--distrib-optim-fully-reshardable-mem-efficient requires -enable-gloo-process-groups'
+        """Reject unsupported training layouts before allocating model storage."""
+        checkpoint = self.checkpoint
+        if checkpoint.save or checkpoint.load or checkpoint.pretrained_checkpoint:
+            transformer = self.model.transformer
+            if (
+                transformer.num_moe_experts or transformer.fp16 or transformer.fp8 or transformer.fp4
+                or transformer.gtp_weight_remat_size > 1 or transformer.mtp_num_layers
+            ):
+                raise ValueError("Native checkpoints currently support dense FP32/BF16 GPT only")
+            if checkpoint.ckpt_format != "dcp":
+                raise ValueError("Persistent training checkpoints require native DCP")
+            if isinstance(self.ddp, TorchFullyShardedDataParallelConfig) or self.ddp.use_megatron_fsdp:
+                raise ValueError("Native DCP does not yet support FSDP")
+            if self.builds_optimizer() and (
+                self.optimizer.optimizer != "adam" or not self.optimizer.use_distributed_optimizer
+            ):
+                raise ValueError("Native DCP training requires distributed Adam")
         if self.optimizer.overlap_param_gather and checkpoint.save is not None:
             assert checkpoint.save_params_interval is None, \
                 '--save-params-interval is not supported with --overlap-param-gather'
@@ -1195,9 +1171,6 @@ class PretrainConfigContainer(ConfigContainerBase):
         # Checkpoint derivations. The conditions are validate_args', and the warning fires only
         # when a value changes, so a CLI run, whose arguments validate_args already normalized,
         # stays silent.
-        if self.checkpoint.ckpt_convert_format is not None:
-            # A conversion run exits instead of training from random weights.
-            self.checkpoint.exit_on_missing_checkpoint = True
         if not self.builds_optimizer() and self.checkpoint.load_optim:
             from megatron.training.utils import warn_rank_0
 

@@ -28,18 +28,6 @@ def test_flops_state_survives_checkpoint_resume(flops, tmp_path):
         assert restored.num_floating_point_operations_so_far == flops
 
 
-def test_checkpoint_comparison_accepts_unavailable_flops(run_config):
-    # NaN is not equal to itself; compare the status without changing saved data.
-    key = "num_floating_point_operations_so_far"
-    original = {key: float("nan")}
-    comparison = training.preprocess_common_state_dict(original)
-    assert comparison[key] is None
-    assert math.isnan(original[key])
-    assert comparison == training.preprocess_common_state_dict({key: float("nan")})
-    assert comparison != training.preprocess_common_state_dict({key: 0.0})
-    assert training.preprocess_common_state_dict({key: 123.5}) == {key: 123.5}
-
-
 @pytest.mark.parametrize("log_throughput", [False, True])
 def test_logging_without_flops_continues(monkeypatch, run_config, log_throughput):
     run_config.logger.log_interval = 1

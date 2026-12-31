@@ -45,6 +45,7 @@ from megatron.core import mpu, tensor_parallel
 
 # First-party.
 from megatron.core._rank_utils import safe_get_rank, safe_get_world_size
+from megatron.core.checkpointing import Checkpointer, find_checkpoint
 from megatron.core.datasets.data_schedule import wrap_data_iterator
 from megatron.core.distributed import DistributedDataParallel as DDP
 from megatron.core.distributed import (
@@ -90,7 +91,6 @@ from megatron.core.optimizer import (
 )
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.layer_wise_optimizer import configure_ddp_for_layer_wise_optimizer
-from megatron.core.optimizer.optimizer import param_group_identifier_keys
 from megatron.core.optimizer.optimizer_cuda_graph import OptimizerCudaGraphWrapper
 from megatron.core.optimizer.qk_clip import clip_qk
 from megatron.core.optimizer_param_scheduler import (
@@ -126,7 +126,6 @@ from megatron.core.rerun_state_machine import (
 from megatron.core.transformer.cuda_graphs import TECudaGraphHelper
 from megatron.core.transformer.experimental_attention_variant.dsa import DSAIndexerLossLoggingHelper
 from megatron.core.transformer.module import Float16Module
-from megatron.core.transformer.moe import upcycling_utils
 from megatron.core.transformer.moe.moe_logging import get_moe_metrics_tracker
 from megatron.core.transformer.moe.paged_stash import PagedStashRunner
 from megatron.core.transformer.moe.router_trace import get_moe_router_tracer, init_moe_router_tracer
@@ -150,19 +149,15 @@ from megatron.training.callbacks import (
     CallbackManager,
     normalize_callbacks,
 )
-from megatron.training.checkpoint_manager import (
-    CheckpointLoadContext,
-    CheckpointSaveContext,
-    get_checkpoint_manager,
-    set_checkpoint_manager,
-)
 from megatron.training.checkpointing import (
-    checkpoint_exists,
     get_loaded_iteration,
     load_checkpoint,
     maybe_load_dataloader_state,
+    maybe_save_dataloader_state,
     save_checkpoint,
     save_grads,
+    save_tokenizer_assets,
+    set_loaded_iteration,
 )
 from megatron.training.config import TrainingConfig, ValidationConfig
 from megatron.training.config.container import PretrainConfigContainer
@@ -188,7 +183,6 @@ from megatron.training.models.hybrid import (
     hybrid_metrics_group,
     is_hybrid_encoder_stage,
 )
-from megatron.training.peft.utils import checkpoint_kwargs as peft_checkpoint_kwargs
 from megatron.training.utils import is_gtp_remat_active, is_hybrid_model
 
 # Local.
@@ -212,6 +206,7 @@ from .global_vars import (
     get_telemetry,
     get_tensorboard_writer,
     get_timers,
+    get_tokenizer,
     get_train_state,
     get_wandb_writer,
 )
@@ -1295,64 +1290,6 @@ def _get_start_time_from_progress_log(save_dir: str, world_size: int):
     return datetime.strptime(start_time, '%Y-%m-%d %H:%M:%S'), start_num_floating_point_operations
 
 
-def preprocess_common_state_dict(common_state_dict):
-    import copy
-
-    # Convert args key of type namespace to dictionary
-    preprocessed_common_state_dict = copy.deepcopy(common_state_dict)
-    # This copy is only used for cross-rank comparison. Equal unavailable counts
-    # must compare equal; the checkpoint itself still retains the NaN value.
-    flops_key = 'num_floating_point_operations_so_far'
-    flops = preprocessed_common_state_dict.get(flops_key)
-    if isinstance(flops, float) and math.isnan(flops):
-        preprocessed_common_state_dict[flops_key] = None
-    if 'args' in preprocessed_common_state_dict:
-        preprocessed_common_state_dict['args'] = vars(preprocessed_common_state_dict['args'])
-        # CLI launch metadata differs by rank and is absent in config-only runs.
-        preprocessed_common_state_dict['args'].pop('local_rank', None)
-        preprocessed_common_state_dict['args'].pop('rank', None)
-    if (
-        get_run_config().optimizer.use_distributed_optimizer
-        and "optimizer" in preprocessed_common_state_dict
-    ):
-        def reorder_inner_param_groups(optimizer_state_dict):
-            # When distributed optimizer loading, source param groups will be reordered,
-            # so we reorder the param groups here to prevent warning.
-
-            # Pop empty param_state.
-            if "param_state" in optimizer_state_dict and not optimizer_state_dict["param_state"]:
-                optimizer_state_dict.pop("param_state")
-
-            # Reorder param groups.
-            if "optimizer" not in optimizer_state_dict:
-                return
-            inner_optimizer = optimizer_state_dict["optimizer"]
-            if "param_groups" not in inner_optimizer:
-                return
-            param_groups = inner_optimizer["param_groups"]
-            # Treat missing and explicit None identifier values as equivalent.
-            # Wrap each component so None never compares directly with floats or strings.
-            def key_fn(pg):
-                return [
-                    (value is not None, value)
-                    for value in (pg.get(key) for key in param_group_identifier_keys)
-                ]
-            param_groups.sort(key=key_fn)
-            inner_optimizer["param_groups"] = param_groups
-
-        optimizer_state_dict = preprocessed_common_state_dict['optimizer']
-        if "optimizer" in optimizer_state_dict:
-            # Only 1 optimizer in chained optimizer.
-            reorder_inner_param_groups(optimizer_state_dict)
-        else:
-            # Multiple optimizers in chained optimizer.
-            for i in range(len(optimizer_state_dict)):
-                if i in optimizer_state_dict.keys():
-                    reorder_inner_param_groups(optimizer_state_dict[i])
-
-    return preprocessed_common_state_dict
-
-
 def _get_train_full_dataset_sample_count(args, dataset_provider):
     """Measure the training horizon without restoring a temporary dataloader.
 
@@ -1389,20 +1326,6 @@ def _get_train_full_dataset_sample_count(args, dataset_provider):
         raise ValueError("--train-full-dataset resolved to an empty training dataset")
     return int(total_num_samples)
 
-
-def _finalize_async_saves_at_exit(terminate: bool) -> None:
-    """Blocking-finalize async saves through the checkpoint manager.
-
-    ``initialize_megatron`` starts Megatron's native persistent checkpoint worker regardless of
-    which manager is selected. After the selected manager finalizes, close any native queue the
-    trainer still owns. This is a no-op if the manager already closed it (the closed queue
-    reference is cleared) or if the queue was never created.
-    """
-    get_checkpoint_manager().finalize_async_saves(blocking=True, terminate=terminate)
-    if terminate:
-        from megatron.training.async_utils import maybe_finalize_async_save
-
-        maybe_finalize_async_save(blocking=True, terminate=True)
 
 
 def pretrain(
@@ -1513,7 +1436,7 @@ def pretrain(
     ft_integration.setup(
         cfg_container.fault_tolerance,
         checkpoint_dir=cfg_container.checkpoint.save,
-        async_save=cfg_container.checkpoint.async_save,
+        async_save=False,
     )
     timestamp_after_in_job_setup = time.time()
 
@@ -2073,11 +1996,8 @@ def pretrain(
     if wandb_writer:
         wandb_writer.finish()
 
-    ft_integration.on_checkpointing_start()
-    _finalize_async_saves_at_exit(terminate=True)
-    ft_integration.on_checkpointing_end(is_async_finalization=True)
-    # The manager is shut down; drop it so a later run in this process builds a fresh one.
-    set_checkpoint_manager(None)
+    if "checkpointer" in checkpointing_context:
+        checkpointing_context["checkpointer"].close()
 
     one_logger and one_logger.log_metrics(
         {'app_finish_time': one_logger_utils.get_timestamp_in_ms()}
@@ -2837,125 +2757,67 @@ def setup_model_and_optimizer(
     setup_dp_group = _get_memory_report_dp_group(_get_model_pg_collection(model[0]))
     report_memory("(after model and optimizer build)", process_group=setup_dp_group)
 
-    if getattr(args, 'moe_use_upcycling', False):
-        torch.distributed.barrier()
-        assert not checkpoint_exists(cfg.checkpoint.save), (
-            "The upcycling destination directory already exists. "
-            "Please check if --moe-use-upcycling is mistakenly enabled. "
-            "Upcycling should only be set for the first run when converting the dense model. "
-            "All subsequent runs should remove this flag. "
+    policy = cfg.checkpoint
+    if getattr(args, "moe_use_upcycling", False):
+        raise ValueError("Native DCP does not yet support MoE upcycling")
+    if policy.save or policy.load or policy.pretrained_checkpoint:
+        if policy.ckpt_format != "dcp":
+            raise ValueError("Persistent training checkpoints require --ckpt-format dcp")
+        checkpointer = Checkpointer(
+            model=model,
+            optimizer=optimizer,
+            opt_param_scheduler=opt_param_scheduler,
+            train_state=train_state,
+            config=policy,
         )
-        # before changing moe related global args, save them in local variables
-        num_experts = args.num_experts
-        expert_model_parallel_size = args.expert_model_parallel_size
-        moe_ffn_hidden_size = args.ffn_hidden_size
+        if checkpointing_context is not None:
+            checkpointing_context["checkpointer"] = checkpointer
 
-        # set dense model related args in to global args before getting dense model
-        args.num_experts = None
-        args.expert_model_parallel_size = 1
-        args.ffn_hidden_size = moe_ffn_hidden_size * args.moe_upcycling_granularity
-
-        # get dense model
-        dense_transformer_config = None
-        if not use_model_builder:
-            # Preserve callback upcycling without mutating the live MoE config.
-            # Native-builder upcycling and its legacy policy remain a separate follow-up.
-            dense_transformer_config = copy.deepcopy(cfg.model.transformer)
-            dense_transformer_config.num_moe_experts = None
-            dense_transformer_config.expert_model_parallel_size = 1
-            dense_transformer_config.ffn_hidden_size *= args.moe_upcycling_granularity
-        dense_model_for_upcycling = _build_model_wrapper(
-            wrap_with_ddp=True, transformer_config=dense_transformer_config
-        )
-
-        # recover moe upcycling related args in global args before executing upcycling
-        args.num_experts = num_experts
-        args.expert_model_parallel_size = expert_model_parallel_size
-        args.ffn_hidden_size = moe_ffn_hidden_size
-
-        # execute upcycling
-        _, train_state.num_floating_point_operations_so_far = upcycling_utils.load_and_upcycle_model(
-            load_checkpoint,
-            unwrapped_model,
-            dense_model_for_upcycling,
-            load_kwargs={
-                'model': dense_model_for_upcycling,
-                'optimizer': None,
-                'opt_param_scheduler': None,
-                'restore_training_state': True,
-            },
-        )
-        train_state.iteration = 1
-        train_state.resume_iteration = 1
-        train_state.resume_num_floating_point_operations = (
-            train_state.num_floating_point_operations_so_far
-        )
-        update_num_microbatches(consumed_samples=train_state.consumed_train_samples, verbose=True)
-        save_checkpoint(
-            train_state.iteration, model, None, None, train_state.num_floating_point_operations_so_far
-        )
-        # This save bypasses the checkpoint manager, so the manager's finalizer never sees the
-        # native async queue. Drain it here so the checkpoint metadata is published. The
-        # queue may be shared with later saves, so drain it without closing; it is closed at exit.
-        from megatron.training.async_utils import maybe_finalize_async_save
-
-        maybe_finalize_async_save(blocking=True, terminate=False)
-        torch.distributed.barrier()
-        del dense_model_for_upcycling
-        # CPU offload keeps separate optimizer copies of FP32 parameters as well.
-        if optimizer is not None and (
-            cfg.model.transformer.fp16
-            or cfg.model.transformer.bf16
-            or cfg.optimizer.optimizer_cpu_offload
-        ):
-            optimizer.reload_model_params()
-        print_rank_0(f'Upcycled checkpoint saved to {cfg.checkpoint.save}')
-
-    if (
-        cfg.checkpoint.load is not None or cfg.checkpoint.pretrained_checkpoint is not None
-    ) and not getattr(args, 'moe_use_upcycling', False):
+    if policy.load or policy.pretrained_checkpoint:
         one_logger and one_logger.log_metrics(
             {'load_checkpoint_start_time': one_logger_utils.get_timestamp_in_ms()}
         )
         timers('load-checkpoint', log_level=0).start(barrier=True)
         with _otel_managed_span('load_checkpoint', 'megatron.checkpoint.load', is_goodput_span=True):
 
-            ckpt_pgc = getattr(unwrapped_model[0], "pg_collection", None)
-            train_state.iteration, train_state.num_floating_point_operations_so_far = (
-                get_checkpoint_manager().load(
-                    CheckpointLoadContext(
-                        model=model,
-                        optimizer=optimizer,
-                        opt_param_scheduler=opt_param_scheduler,
-                        checkpointing_context=checkpointing_context,
-                        restore_training_state=True,
-                        record_finetune=True,
-                        tp_group=ckpt_pgc.tp if ckpt_pgc is not None else None,
-                        pp_group=ckpt_pgc.pp if ckpt_pgc is not None else None,
-                        # Replica_id must match the save path (see save_checkpoint_and_time): use
-                        # the gtp_remat-inclusive group, not replicate dp_cp, or gtp_remat peers
-                        # collide.
-                        dp_cp_group=getattr(ckpt_pgc, "dp_cp_gtp_remat", None),
-                        dp_group=ckpt_pgc.dp if ckpt_pgc is not None else None,
-                        expt_dp_group=ckpt_pgc.expt_dp if ckpt_pgc is not None else None,
-                        rng_state_key_prefix=getattr(unwrapped_model[0], "rng_state_key_prefix", ""),
-                        train_state=train_state,
-                        config=cfg,
-                        **peft_checkpoint_kwargs(model, cfg),
-                    )
+            path = find_checkpoint(policy.load, policy.ckpt_step) if policy.load else None
+            finetune = policy.finetune
+            local_step = -1
+            if (
+                policy.non_persistent_ckpt_type == "local"
+                and policy.load and policy.ckpt_step is None and not finetune
+            ):
+                local_step = checkpointing_context["local_checkpoint_manager"].find_latest()
+            if path is None and local_step < 0 and policy.pretrained_checkpoint and policy.ckpt_step is None:
+                path = find_checkpoint(policy.pretrained_checkpoint)
+                finetune = True
+            # Local recovery uses NVRx and the original rank layout. Never send
+            # a persistent DCP directory to the local recovery reader.
+            latest = -1
+            if path and path.name.startswith("iter_") and path.name[5:].isdigit():
+                latest = int(path.name[5:])
+            if local_step > latest and (path is None or latest >= 0):
+                train_state.iteration, train_state.num_floating_point_operations_so_far = load_checkpoint(
+                    model, optimizer, opt_param_scheduler, checkpointing_context=checkpointing_context,
+                    ckpt_format="torch_dist", pretrained_checkpoint=None, record_finetune=True,
                 )
-            )
+            elif path is None:
+                if policy.exit_on_missing_checkpoint or policy.ckpt_step is not None or finetune:
+                    raise FileNotFoundError(f"No completed DCP checkpoint in {policy.load or policy.pretrained_checkpoint}")
+                print_rank_0("No completed checkpoint found, starting from scratch")
+            else:
+                checkpointer.load(path, weights_only=finetune)
+                train_state.effective_finetune = finetune
+                set_loaded_iteration(train_state.iteration)
+                if train_state.iteration > 0:
+                    ft_integration.on_checkpoint_loaded(is_local_chkpt=False)
+                print_rank_0(f"Loaded DCP checkpoint {path} at iteration {train_state.iteration}")
             train_state.resume_iteration = train_state.iteration
             train_state.resume_num_floating_point_operations = (
                 train_state.num_floating_point_operations_so_far
             )
             # Checkpoint loading restores progress; training owns the runtime calculator.
             update_num_microbatches(consumed_samples=train_state.consumed_train_samples, verbose=True)
-        # Barrier + min/max all-reduce right after the load. Unlike the checkpoint
-        # SAVE (ragged writers -> cross-rank skew at timers.log), the fully-parallel
-        # LOAD is uniform across ranks (~ms spread), so no meaningful skew
-        # serializes here -- left unspanned; megatron.checkpoint.load covers the
-        # (uniform) restart cost.
         timers('load-checkpoint').stop(barrier=True)
         timers.log(['load-checkpoint'])
         one_logger and one_logger.log_metrics(
@@ -3025,29 +2887,6 @@ def setup_model_and_optimizer(
         unwrapped_model[0].init_state_dict_from_bert()
         if cfg.model.transformer.fp16:
             optimizer.reload_model_params()
-
-    # Convert checkpoint format: one save under the target format and directory, passed to this
-    # save only; the registered section and the arguments are left as they are.
-    if cfg.checkpoint.ckpt_convert_format is not None:
-        converted_format = cfg.checkpoint.ckpt_convert_format
-        save_checkpoint(
-            train_state.iteration,
-            model,
-            optimizer,
-            opt_param_scheduler,
-            train_state.num_floating_point_operations_so_far,
-            preprocess_common_state_dict_fn=preprocess_common_state_dict,
-            save=os.path.join(cfg.checkpoint.ckpt_convert_save, converted_format),
-            ckpt_format=converted_format,
-            verify_integrity=cfg.checkpoint.verify_integrity and converted_format == "torch_dist",
-            **peft_checkpoint_kwargs(model, cfg),
-        )
-
-        print_rank_0(
-            "> converted checkpoint: %s -> %s." % (cfg.checkpoint.ckpt_format, converted_format)
-        )
-        torch.distributed.barrier()
-        exit()
 
     return model, optimizer, opt_param_scheduler
 
@@ -4309,10 +4148,9 @@ def compute_throughputs_and_append_to_progress_log(iteration, num_floating_point
     ) / (elapsed_time * 10**12 * llm_world_size)
 
     tokens_so_far = train_state.consumed_train_samples * sequence_length
-    saved_ckpt_prefix = 'Saving async checkpoint' if checkpoint.async_save else 'Saved checkpoint'
     append_to_progress_log(
         checkpoint.save,
-        f"{saved_ckpt_prefix}\tIteration: {iteration}\t"
+        f"Saved checkpoint\tIteration: {iteration}\t"
         f"Job throughput: {job_throughput:.1f} TFLOP/s/GPU\t"
         f"Cumulative throughput: {cumulative_throughput:.1f} TFLOP/s/GPU\t"
         f"Floating-point operations: {num_floating_point_operations_so_far:.2e}\t"
@@ -4391,7 +4229,7 @@ def save_checkpoint_and_time(
 
     # OTel: single goodput span parenting ALL exposed (main-thread) checkpoint
     # cost -- the total wall-clock the training loop is blocked on the checkpoint:
-    # pre-save buffer free, state-dict generation, the async dispatch, AND the
+    # state-dict generation, the synchronous write, and the
     # post-save cross-rank skew wait at timers.log. Everything below nests under
     # it (megatron.func.save_checkpoint_and_time, megatron.checkpoint.save,
     # timers_log, post_save_barrier). start_span + context attach (not a `with`)
@@ -4407,8 +4245,9 @@ def save_checkpoint_and_time(
         _exposed_save_token = _octx.attach(_otr.set_span_in_context(_exposed_save_span))
     try:
 
-        # Synchronize forward pre-hook state before checkpoint save to avoid race conditions
-        if should_disable_forward_pre_hook(args, optimizer):
+        # Only local recovery snapshots the live compute weights. Persistent DCP
+        # reads FP32 master slices and must not dispatch another parameter gather.
+        if non_persistent_ckpt and should_disable_forward_pre_hook(args, optimizer):
             force_param_sync(model, optimizer=optimizer)
 
         # Stop timer to get accurate train interval time and exclude checkpointing duration
@@ -4417,31 +4256,12 @@ def save_checkpoint_and_time(
 
         # Log E2E metrics before save-checkpoint
         one_logger_utils.track_e2e_metrics()
-        # Free overlap param-gather buffers so that the async checkpoint worker
-        # process has enough GPU headroom for D2H tensor transfers.
-        with _otel_managed_span('checkpoint', 'megatron.checkpoint.reclaim_memory', is_goodput_span=True):
-            for model_chunk in model:
-                if hasattr(model_chunk, 'free_overlap_buffers'):
-                    model_chunk.free_overlap_buffers()
-
         # timer.log() reports the min & max time. We do not need a barrier here.
         timer_key = 'save-checkpoint-non-persistent' if non_persistent_ckpt else 'save-checkpoint'
         timers(timer_key, log_level=0).start(barrier=False)
 
-        # Resolve checkpoint groups from this rank's module PGC; None for stock runs
-        # falls back to the mpu groups inside save_checkpoint (byte-identical).
-        ckpt_pgc = getattr(unwrap_model(model)[0], "pg_collection", None)
-        tp_group = getattr(ckpt_pgc, "tp", None) if ckpt_pgc is not None else None
-        pp_group = getattr(ckpt_pgc, "pp", None) if ckpt_pgc is not None else None
-        cp_group = getattr(ckpt_pgc, "cp", None) if ckpt_pgc is not None else None
-        dp_group = getattr(ckpt_pgc, "dp", None) if ckpt_pgc is not None else None
-        # Dataloader state is indexed by the rank the loader shards on, which spans gtp_remat.
-        dp_gtp_remat_group = getattr(ckpt_pgc, "dp_gtp_remat", None) if ckpt_pgc is not None else None
-        # Replica_id needs the gtp_remat-inclusive group (dp_cp_gtp_remat), not replicate dp_cp.
-        dp_cp_group = getattr(ckpt_pgc, "dp_cp_gtp_remat", None) if ckpt_pgc is not None else None
-        expt_dp_group = getattr(ckpt_pgc, "expt_dp", None) if ckpt_pgc is not None else None
-        # Per-grid rng key namespace set by a multi-grid model; '' for stock single-grid.
-        rng_state_key_prefix = getattr(unwrap_model(model)[0], "rng_state_key_prefix", "")
+        groups = unwrap_model(model)[0].pg_collection
+        dp_gtp_remat_group = getattr(groups, "dp_gtp_remat", groups.dp)
 
         global num_checkpoints_memory_reported, MAX_NUM_CHECKPOINTS_MEMORY_REPORTED
         should_report_memory = num_checkpoints_memory_reported < MAX_NUM_CHECKPOINTS_MEMORY_REPORTED
@@ -4453,41 +4273,44 @@ def save_checkpoint_and_time(
 
         # Save checkpoint.
         with _otel_managed_span('checkpoint', 'megatron.checkpoint.save', is_goodput_span=True, **{'megatron.iteration': iteration}):
-            # One reentrant FT section covers the manager and the native save_checkpoint, so each
-            # successful save is counted once and a failed save is not counted.
             with ft_integration.checkpoint_save_section():
-                get_checkpoint_manager().save(
-                    CheckpointSaveContext(
-                        iteration=iteration,
-                        model=model,
-                        optimizer=optimizer,
-                        opt_param_scheduler=opt_param_scheduler,
-                        num_floating_point_operations_so_far=num_floating_point_operations_so_far,
-                        checkpointing_context=checkpointing_context,
-                        non_persistent_ckpt=non_persistent_ckpt,
-                        train_data_iterator=train_data_iterator,
-                        preprocess_common_state_dict_fn=preprocess_common_state_dict,
-                        tp_group=tp_group,
-                        pp_group=pp_group,
-                        dp_cp_group=dp_cp_group,
-                        dp_group=dp_group,
-                        dp_gtp_remat_group=dp_gtp_remat_group,
-                        expt_dp_group=expt_dp_group,
-                        rng_state_key_prefix=rng_state_key_prefix,
-                        cp_group=cp_group,
-                        on_saved=on_saved,
-                        train_state=get_train_state(),
-                        config=get_run_config(),
-                        **peft_checkpoint_kwargs(model, cfg),
+                if non_persistent_ckpt:
+                    save_checkpoint(
+                        iteration, model, optimizer, opt_param_scheduler,
+                        num_floating_point_operations_so_far, checkpointing_context,
+                        non_persistent_ckpt=True, train_data_iterator=train_data_iterator,
+                        ckpt_format="torch_dist", on_saved=on_saved,
                     )
-                )
+                else:
+                    productive_metrics = one_logger_utils.on_save_checkpoint_start(False)
+                    state = get_train_state()
+                    state.iteration = iteration
+                    state.num_floating_point_operations_so_far = num_floating_point_operations_so_far
+                    path = os.path.join(cfg.checkpoint.save, f"iter_{iteration:07d}")
+                    maybe_save_dataloader_state(
+                        train_data_iterator, iteration,
+                        getattr(getattr(cfg.data, "dataloader", None), "dataloader_save", None),
+                        tp_group=groups.tp, pp_group=groups.pp,
+                        dp_group=dp_gtp_remat_group, cp_group=groups.cp,
+                    )
 
-            # Stop timer and compute time elapsed to save checkpoint. Stop timer before timers.log() call as it resets the timer.
-            # Since timer.log() reports the min & max time, we do not need a barrier here.
+                    def write_assets(directory):
+                        cfg.to_yaml(str(directory / "run_config.yaml"))
+                        if cfg.checkpoint.save_tokenizer_assets:
+                            save_tokenizer_assets(
+                                get_tokenizer(), cfg.tokenizer, str(directory), raise_on_error=True
+                            )
+
+                    checkpointing_context["checkpointer"].save(path, write_assets=write_assets)
+                    if is_last_rank():
+                        one_logger_utils.on_save_checkpoint_success(productive_metrics, False)
+                    print_rank_0(f"Saved DCP checkpoint {path} at iteration {iteration}")
+                    if on_saved is not None:
+                        on_saved()
+
             timers(timer_key).stop(barrier=False)
             save_checkpoint_duration = timers(timer_key).elapsed(reset=False)
         if should_report_memory:
-            # Track memory after checkpoint save.
             with _otel_managed_span('checkpoint', 'megatron.checkpoint.report_memory', is_goodput_span=True):
                 report_memory(f"(after save_checkpoint for iteration {iteration})", process_group=dp_gtp_remat_group)
         num_checkpoints_memory_reported += 1
@@ -4502,7 +4325,7 @@ def save_checkpoint_and_time(
         one_logger_utils.track_e2e_metrics()
 
         one_logger_utils.on_save_checkpoint_end(
-            save_checkpoint_duration, iteration, cfg.checkpoint.async_save
+            save_checkpoint_duration, iteration, async_save=False
         )
 
         if cfg.logger.log_progress and not non_persistent_ckpt:
@@ -4591,12 +4414,6 @@ def post_training_step_callbacks(
         if should_disable_forward_pre_hook(args, optimizer):
             enable_forward_pre_hook(model)
 
-    # Autoresume.
-    if cfg.fault_tolerance.adlr_autoresume and (
-        iteration % cfg.fault_tolerance.adlr_autoresume_interval == 0
-    ):
-        check_adlr_autoresume_termination(iteration, model, optimizer, opt_param_scheduler)
-
     # Profiling.
     if (
         (cfg.profiling.use_nsys_profiler or cfg.profiling.use_pytorch_profiler)
@@ -4650,7 +4467,24 @@ def checkpoint_and_decide_exit(
     --exit-duration-in-mins is set). Actual exit happens in main training loop
     based on the return value of this function."""
     cfg = get_run_config()
-    timers = get_timers()
+
+    def save(*, non_persistent_ckpt=False):
+        save_checkpoint_and_time(
+            iteration,
+            model,
+            optimizer,
+            opt_param_scheduler,
+            num_floating_point_operations_so_far,
+            checkpointing_context,
+            non_persistent_ckpt=non_persistent_ckpt,
+            train_data_iterator=train_data_iterator,
+            callback_manager=callback_manager,
+        )
+
+    if cfg.fault_tolerance.adlr_autoresume and (
+        iteration % cfg.fault_tolerance.adlr_autoresume_interval == 0
+    ):
+        check_adlr_autoresume_termination(save)
 
     # Exit based on signal handler.
     saved_checkpoint = False
@@ -4658,16 +4492,7 @@ def checkpoint_and_decide_exit(
         signal_handler = get_signal_handler()
         if any(signal_handler.signals_received()):
             if cfg.checkpoint.save:
-                save_checkpoint_and_time(
-                    iteration,
-                    model,
-                    optimizer,
-                    opt_param_scheduler,
-                    num_floating_point_operations_so_far,
-                    checkpointing_context,
-                    train_data_iterator=train_data_iterator,
-                    callback_manager=callback_manager,
-                )
+                save()
             print_datetime('exiting program after receiving SIGTERM.')
 
             return True
@@ -4678,16 +4503,7 @@ def checkpoint_and_decide_exit(
         and cfg.checkpoint.save_interval
         and iteration % cfg.checkpoint.save_interval == 0
     ):
-        save_checkpoint_and_time(
-            iteration,
-            model,
-            optimizer,
-            opt_param_scheduler,
-            num_floating_point_operations_so_far,
-            checkpointing_context,
-            train_data_iterator=train_data_iterator,
-            callback_manager=callback_manager,
-        )
+        save()
         saved_checkpoint = True
 
     elif (
@@ -4695,17 +4511,7 @@ def checkpoint_and_decide_exit(
         and cfg.checkpoint.non_persistent_save_interval
         and iteration % cfg.checkpoint.non_persistent_save_interval == 0
     ):
-        save_checkpoint_and_time(
-            iteration,
-            model,
-            optimizer,
-            opt_param_scheduler,
-            num_floating_point_operations_so_far,
-            checkpointing_context,
-            non_persistent_ckpt=True,
-            train_data_iterator=train_data_iterator,
-            callback_manager=callback_manager,
-        )
+        save(non_persistent_ckpt=True)
         saved_checkpoint = True
 
     # Exit based on duration.
@@ -4722,16 +4528,7 @@ def checkpoint_and_decide_exit(
         done = done_cuda.item()
         if done:
             if cfg.checkpoint.save and not saved_checkpoint:
-                save_checkpoint_and_time(
-                    iteration,
-                    model,
-                    optimizer,
-                    opt_param_scheduler,
-                    num_floating_point_operations_so_far,
-                    checkpointing_context,
-                    train_data_iterator=train_data_iterator,
-                    callback_manager=callback_manager,
-                )
+                save()
             print_datetime(f'exiting program after {train_time} minutes')
 
             return True
@@ -4745,16 +4542,7 @@ def checkpoint_and_decide_exit(
         and iteration in cfg.train.phase_transition_iterations
     ):
         if cfg.checkpoint.save and not saved_checkpoint:
-            save_checkpoint_and_time(
-                iteration,
-                model,
-                optimizer,
-                opt_param_scheduler,
-                num_floating_point_operations_so_far,
-                checkpointing_context,
-                train_data_iterator=train_data_iterator,
-                callback_manager=callback_manager,
-            )
+            save()
         print_datetime(f'exiting program at iteration {iteration}')
 
         return True
@@ -4935,7 +4723,7 @@ def train(
         seq_length=get_training_data_sequence_length(cfg),
         train_iters=cfg.train.train_iters,
         save=cfg.checkpoint.save,
-        async_save=cfg.checkpoint.async_save,
+        async_save=False,
         log_throughput=cfg.logger.log_throughput,
         num_floating_point_operations_so_far=train_state.num_floating_point_operations_so_far,
     )
@@ -5191,19 +4979,6 @@ def train(
                     nsys_nvtx_context = torch.autograd.profiler.emit_nvtx(record_shapes=cfg.profiling.record_shapes)
                     nsys_nvtx_context.__enter__()
 
-        # Fault-tolerance heartbeat at the top of the loop -- uninstrumented
-        # main-thread work that sits in the post-checkpoint gap alongside the
-        # exit-duration barrier.
-        with _otel_managed_span('checkpoint', 'megatron.checkpoint.ft_heartbeat', is_goodput_span=True):
-            ft_integration.on_checkpointing_start()
-        # Non-blocking finalize of the *previous* async checkpoint, on the
-        # training critical path -- this is the "exposed" cost the async save
-        # imposes back on the loop (the flip side of the background write span
-        # on the worker), and shows up as a per-iteration gap near checkpoint
-        # boundaries. Cheap most iterations, blocks when finalizing.
-        with _otel_managed_span('checkpoint', 'megatron.checkpoint.save.finalize', is_goodput_span=True):
-            get_checkpoint_manager().finalize_async_saves(blocking=False)
-        ft_integration.on_checkpointing_end(is_async_finalization=True)
         # Update the timeout for all process groups after initialization
         # We update the timeout after the first successful iteration,
         # which takes longer than others usually
@@ -5681,14 +5456,6 @@ def train(
     # Close out pre-hooks if using distributed optimizer and overlapped param gather.
     if pre_hook_enabled:
         disable_forward_pre_hook(model, optimizer=optimizer)
-
-    ft_integration.on_checkpointing_start()
-    # Finalize all unfinished async requests and terminate the persistent
-    # async worker (if enabled) if the code is meant to exit and not return from this
-    # function.
-    with _otel_managed_span('checkpoint', 'megatron.checkpoint.exit_finalize', is_goodput_span=True):
-        _finalize_async_saves_at_exit(terminate=should_exit)
-    ft_integration.on_checkpointing_end(is_async_finalization=True)
 
     if cfg.logger.log_energy:
         energy_monitor.lap()

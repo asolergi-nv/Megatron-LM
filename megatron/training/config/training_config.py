@@ -553,8 +553,8 @@ class LoggerConfig:
 
 
 @dataclass(kw_only=True)
-class CheckpointConfig:
-    """Configuration settings for model checkpointing (saving and loading)."""
+class CheckpointOptions:
+    """The checkpoint options exposed by the Megatron training CLI."""
 
     save: str | None = None
     """Output directory to save checkpoints to."""
@@ -577,14 +577,6 @@ class CheckpointConfig:
     save_dgrads_interval: int | None = None
     """Number of iterations between dgrad saves."""
 
-    save_retain_interval: int | None = None
-    """Number of iterations between retained checkpoints
-    (other checkpoints except the last checkpoint are automatically deleted).
-    """
-
-    most_recent_k: int | None = -1
-    """Number of latest checkpoint to be saved."""
-
     save_optim: bool = True
     """Whether to save the optimizer state with every checkpoint."""
 
@@ -597,27 +589,14 @@ class CheckpointConfig:
     load_optim: bool = True
     """Whether to load the optimizer state when loading a checkpoint."""
 
-    load_main_params_from_ckpt: bool = False
-    """Load main parameters from checkpoint. When loading a model from a checkpoint without loading
-    the optimizer, the model parameters are updated but for fp16 optimizer with main parameters,
-    the main parameters need to also be updated.
-    """
-
     load_rng: bool = True
     """Whether to load the RNG state when loading a checkpoint."""
 
     non_persistent_save_interval: int | None = None
     """Number of iterations between non-persistent saves."""
 
-    non_persistent_ckpt_type: Literal["global", "local", "in_memory"] | None = None
-    """Type of non-persistent model checkpoints.
-    "global" - Saved as a standard checkpoint (e.g., on Lustre) with old checkpoints being removed.
-    "local" - [TBD] Each rank saves a portion of the checkpoint locally (e.g., on SSD/ramdisk).
-    "in_memory" - [TBD] A special kind of local checkpoint that avoids serialization.
-    None - No non-persistent checkpointing (default option)."""
-
-    non_persistent_global_ckpt_dir: str | None = None
-    """Directory containing global non-persistent model checkpoints."""
+    non_persistent_ckpt_type: Literal["local"] | None = None
+    """Use NVRx for local recovery, separately from durable DCP checkpoints."""
 
     non_persistent_local_ckpt_dir: str | None = None
     """Directory containing local non-persistent model checkpoints."""
@@ -635,6 +614,53 @@ class CheckpointConfig:
     ckpt_step: int | None = None
     """Checkpoint step to load model from."""
 
+    exit_on_missing_checkpoint: bool = False
+    """If 'load' is set, but checkpoint is not found (e.g., path typo), then exit instead of random initialization."""
+
+    ckpt_format: Literal["dcp"] = "dcp"
+    """Native, versioned PyTorch DCP checkpoint for dense Megatron training."""
+
+    save_tokenizer_assets: bool = True
+    """Save tokenizer files to checkpoint directory. When enabled, saves all tokenizer artifacts
+    (vocab files, special tokens, tokenizer config) to make checkpoints self-contained and portable.
+    Set to False for performance-sensitive scenarios where tokenizer files are not needed."""
+
+    replication: bool = False
+    """If set, replication of local checkpoints is enabled. Needs to be enabled on all ranks."""
+
+    replication_jump: int | None = None
+    """Specifies `J`, the spacing between ranks storing replicas of a given rank's data. Replicas
+    for rank `n` may be on ranks `n+J`, `n+2J`, ..., or `n-J`, `n-2J`, etc. This flag has an
+    effect only if --replication is used. and must be consistent across all ranks."""
+
+    replication_factor: int = 2
+    """Number of machines storing the replica of a given rank's data."""
+
+
+@dataclass(kw_only=True)
+class CheckpointConfig(CheckpointOptions):
+    """Shared policy also used by local recovery and offline checkpoint tools.
+
+    Options specific to those callers are deliberately outside the training CLI.
+    """
+
+    save_retain_interval: int | None = None
+    """Number of iterations between retained checkpoints
+    (other checkpoints except the last checkpoint are automatically deleted).
+    """
+
+    most_recent_k: int | None = -1
+    """Number of latest checkpoint to be saved."""
+
+    load_main_params_from_ckpt: bool = False
+    """Load main parameters from checkpoint. When loading a model from a checkpoint without loading
+    the optimizer, the model parameters are updated but for fp16 optimizer with main parameters,
+    the main parameters need to also be updated.
+    """
+
+    non_persistent_global_ckpt_dir: str | None = None
+    """Directory containing global non-persistent model checkpoints."""
+
     use_checkpoint_args: bool = False
     """Override model-related command-line arguments with arguments from checkpoint"""
 
@@ -643,16 +669,6 @@ class CheckpointConfig:
 
     use_tokenizer_model_from_checkpoint_args: bool = True
     """If set, do not use tokenizer model path from checkpoint"""
-
-    exit_on_missing_checkpoint: bool = False
-    """If 'load' is set, but checkpoint is not found (e.g., path typo), then exit instead of random initialization."""
-
-    ckpt_format: Literal["torch", "torch_dist", "torch_dcp", "fsdp_dtensor"] = "torch_dist"
-    """ Checkpoint format to use. torch is the format used by torch.save/load.
-    torch_dist is a megatron built-in distributed checkpointing format.
-    torch_dcp is the torch.distributed.checkpoint format.
-    fsdp_dtensor is a torch DCP native, Megatron FSDP training-specific checkpoint format.
-    """
 
     auto_detect_ckpt_format: bool = False
     """Determine if the checkpoint format is in legacy or distributed format. If False,
@@ -799,22 +815,6 @@ class CheckpointConfig:
     by using Gloo (instead of NCCL) and only one rank for saving. Turn on only if experiencing host or device memory
     issues. Has affect only with `dist_ckpt_optim_fully_reshardable` flag."""
 
-    save_tokenizer_assets: bool = True
-    """Save tokenizer files to checkpoint directory. When enabled, saves all tokenizer artifacts
-    (vocab files, special tokens, tokenizer config) to make checkpoints self-contained and portable.
-    Set to False for performance-sensitive scenarios where tokenizer files are not needed."""
-
-    replication: bool = False
-    """If set, replication of local checkpoints is enabled. Needs to be enabled on all ranks."""
-
-    replication_jump: int | None = None
-    """Specifies `J`, the spacing between ranks storing replicas of a given rank's data. Replicas
-    for rank `n` may be on ranks `n+J`, `n+2J`, ..., or `n-J`, `n-2J`, etc. This flag has an
-    effect only if --replication is used. and must be consistent across all ranks."""
-
-    replication_factor: int = 2
-    """Number of machines storing the replica of a given rank's data."""
-
     verify_integrity: bool = False
     """Whether to hash checkpointing files during save and validate their integrity during load."""
 
@@ -850,13 +850,6 @@ class CheckpointConfig:
 
     save_rng_state_per_dp_rank: bool = False
     """Save distinct RNG states for data-parallel ranks whose runtime RNG streams can diverge."""
-    custom_manager_class: str | None = None
-    """Fully qualified class name for a custom CheckpointManager implementation.
-    When set, checkpoint operations will instantiate and delegate to this class instead of the default
-    checkpoint manager. The custom class must implement the `CheckpointManager` protocol
-    defined in `megatron.training.checkpoint_manager`.
-    Example: ``'mypackage.checkpoint.MyCheckpointManager'``
-    """
 
     @property
     def use_dist_ckpt(self) -> bool:
@@ -880,14 +873,20 @@ class CheckpointConfig:
         assert self.async_strategy in ["nvrx"], \
             f"async_strategy {self.async_strategy} is not supported. Available strategies: nvrx."
 
-        if self.custom_manager_class is not None:
-            from megatron.training.config.instantiate_utils import target_allowlist
+        if self.ckpt_format == "dcp" and (self.save or self.load or self.pretrained_checkpoint):
+            if self.non_persistent_ckpt_type not in (None, "local"):
+                raise ValueError("Only local fault recovery can accompany native DCP checkpoints")
+            if self.non_persistent_save_interval and self.non_persistent_ckpt_type != "local":
+                raise ValueError("Non-persistent saves require --non-persistent-ckpt-type local")
+            if self.ckpt_step is not None and (self.ckpt_step < 0 or not self.load):
+                raise ValueError("--ckpt-step requires --load and a non-negative step")
+            if self.fully_parallel_load or self.dist_ckpt_optim_fully_reshardable:
+                raise ValueError("Native DCP uses Adam ownership for both save and load")
+            if self.async_save or self.use_persistent_ckpt_worker:
+                raise ValueError("Native DCP supports synchronous checkpoints only")
+            if self.use_checkpoint_args or self.ckpt_convert_format or self.auto_detect_ckpt_format:
+                raise ValueError("Native DCP requires an explicit launch recipe and versioned checkpoint")
 
-            assert target_allowlist.is_allowed(self.custom_manager_class), (
-                f"checkpoint.custom_manager_class {self.custom_manager_class!r} is not permitted by "
-                "the _target_ allowlist. Register its package with "
-                "megatron.training.config.target_allowlist.add_prefix('<package>.') first."
-            )
         assert self.async_write_results_mp_mode in ["fork", "spawn", "forkserver"], (
             f"async_write_results_mp_mode {self.async_write_results_mp_mode!r} is not supported. "
             "Available modes: fork, spawn, forkserver."
@@ -918,14 +917,14 @@ class CheckpointConfig:
         assert self.non_persistent_ckpt_type in ['global', 'local', None], \
             'Currently only global and local checkpoints are supported'
         if self.non_persistent_ckpt_type == 'local':
+            assert self.non_persistent_local_ckpt_dir is not None, \
+                "Tried to use local checkpointing without specifying --local-ckpt-dir!"
             try:
                 from nvidia_resiliency_ext.checkpointing.local.ckpt_managers.local_manager import (
                     LocalCheckpointManager,
                 )
             except ModuleNotFoundError as e:
                 raise RuntimeError('nvidia_resiliency_ext is required for local checkpointing') from e
-            assert self.non_persistent_local_ckpt_dir is not None, \
-                "Tried to use local checkpointing without specifying --local-ckpt-dir!"
 
         # A save directory without a periodic interval (None or 0) saves at the end of training and
         # on the exit paths only; the same rule for both frameworks (Megatron-Bridge's loops read

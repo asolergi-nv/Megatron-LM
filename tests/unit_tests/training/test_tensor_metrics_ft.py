@@ -163,8 +163,10 @@ def test_autoresume_service_and_cadence_use_config(monkeypatch, run_config, enab
     check = mock.Mock()
     monkeypatch.setattr(training, "check_adlr_autoresume_termination", check)
     for iteration in (1, 2, 3):
-        training.post_training_step_callbacks([], None, None, iteration, None, 0)
-    assert check.call_args_list == ([mock.call(2, [], None, None)] if enabled else [])
+        training.checkpoint_and_decide_exit([], None, None, iteration, 0, {}, None)
+        assert check.call_count == int(enabled and iteration >= 2)
+    if enabled:
+        assert callable(check.call_args.args[0])
 
 
 @pytest.fixture

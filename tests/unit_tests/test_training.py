@@ -12,12 +12,7 @@ import torch
 from megatron.core.tokenizers.utils.build_tokenizer import vocab_size_with_padding
 from megatron.training import training
 from megatron.training.checkpointing import maybe_save_dataloader_state, save_grads
-from megatron.training.config import (
-    CheckpointConfig,
-    StragglerDetectionConfig,
-    TrainingConfig,
-    ValidationConfig,
-)
+from megatron.training.config import StragglerDetectionConfig, TrainingConfig, ValidationConfig
 from megatron.training.global_vars import (
     _set_train_state,
     destroy_global_vars,
@@ -391,57 +386,6 @@ class TestTraining:
         args = create_test_args()
         set_args(args)
         _set_train_state()
-
-    @pytest.mark.parametrize("ckpt_format", ["torch", "torch_dist"])
-    @pytest.mark.parametrize("verify_integrity", [False, True])
-    def test_checkpoint_conversion_preserves_supported_integrity_settings(
-        self, monkeypatch, run_config, ckpt_format, verify_integrity
-    ):
-        """Verify the source before clearing integrity checks for unsupported outputs."""
-        run_config.validation.skip_train = True
-        run_config.checkpoint = CheckpointConfig(
-            load="source-checkpoints",
-            ckpt_format="torch_dist",
-            ckpt_convert_format=ckpt_format,
-            ckpt_convert_save="converted-checkpoints",
-            verify_integrity=verify_integrity,
-        )
-        # The namespace carries no checkpoint settings: the section owns them.
-        args = SimpleNamespace(logits_save_dir=None, logits_load_dir=None, moe_use_upcycling=False)
-
-        def load_checkpoint(ctx):
-            # The source checkpoint is loaded under the run's own policy.
-            assert not hasattr(ctx, "checkpoint")
-            return 123, 456
-
-        def save_checkpoint(*unused_args, **kwargs):
-            # The target format and directory are passed to this save only.
-            assert "checkpoint" not in kwargs
-            assert kwargs["ckpt_format"] == ckpt_format
-            assert kwargs["save"] == str(Path("converted-checkpoints") / ckpt_format)
-            assert kwargs["verify_integrity"] is (verify_integrity and ckpt_format == "torch_dist")
-            # Neither the registered section nor the namespace is written.
-            assert run_config.checkpoint.ckpt_format == "torch_dist"
-            assert run_config.checkpoint.verify_integrity is verify_integrity
-            assert not hasattr(args, "ckpt_format") and not hasattr(args, "save")
-
-        load = Mock(side_effect=load_checkpoint)
-        save = Mock(side_effect=save_checkpoint)
-        monkeypatch.setattr(training, "get_args", lambda: args)
-        monkeypatch.setattr(training, "get_timers", Mock())
-        monkeypatch.setattr(training, "get_one_logger", lambda: None)
-        monkeypatch.setattr(training, "has_nvidia_modelopt", False)
-        monkeypatch.setattr(training, "get_model", Mock(return_value=[torch.nn.Linear(1, 1)]))
-        monkeypatch.setattr(training, "get_num_microbatches", lambda: 1)
-        monkeypatch.setattr(training, "get_current_global_batch_size", lambda: 1)
-        monkeypatch.setattr(training, "update_num_microbatches", Mock())
-        monkeypatch.setattr(training, "get_checkpoint_manager", lambda: SimpleNamespace(load=load))
-        monkeypatch.setattr(training, "save_checkpoint", save)
-
-        with pytest.raises(SystemExit):
-            training.setup_model_and_optimizer(None, lambda: None, cfg_container=run_config)
-        load.assert_called_once()
-        save.assert_called_once()
 
     @pytest.mark.parametrize("build_train", [True, False])
     def test_build_train_valid_test_data_iterators(self, run_config, build_train):

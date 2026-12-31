@@ -106,11 +106,12 @@ def test_resume_updates_microbatches_before_setup_validation(
     monkeypatch.setattr(training, "report_memory", lambda *args, **kwargs: None)
     events = []
 
-    def restore(*unused_args, **unused_kwargs):
-        assert unused_kwargs["restore_training_state"] is True
+    def restore(path, *, weights_only):
+        assert path == Path("checkpoint/iter_0000007")
+        assert not weights_only
+        train_state.iteration = 7
         train_state.consumed_train_samples = restored_samples
         events.append("load")
-        return 7, 0
 
     def update(consumed_samples, verbose):
         assert consumed_samples == restored_samples
@@ -124,8 +125,10 @@ def test_resume_updates_microbatches_before_setup_validation(
         assert events == ["load", "update"]
         raise ReachedBatchValidation
 
-    # The default checkpoint manager resolves load_checkpoint from checkpointing at call time.
-    monkeypatch.setattr("megatron.training.checkpointing.load_checkpoint", restore)
+    monkeypatch.setattr(training, "find_checkpoint", lambda root, step: Path(root) / "iter_0000007")
+    monkeypatch.setattr(training, "Checkpointer", Mock(return_value=SimpleNamespace(load=restore)))
+    monkeypatch.setattr(training, "set_loaded_iteration", Mock())
+    monkeypatch.setattr(training.ft_integration, "on_checkpoint_loaded", Mock())
     monkeypatch.setattr(training, "update_num_microbatches", update)
     monkeypatch.setattr(training, "get_num_microbatches", validate)
     with pytest.raises(ReachedBatchValidation):
@@ -241,8 +244,6 @@ def test_inference_distributed_initialization_without_training_fields(
     for name in (
         "micro_batch_size",
         "global_batch_size",
-        "async_save",
-        "use_persistent_ckpt_worker",
         "rerun_mode",
         "error_injection_rate",
         "error_injection_type",
@@ -261,7 +262,6 @@ def test_inference_distributed_initialization_without_training_fields(
     monkeypatch.setattr(initialize, "_initialize_distributed", distributed)
     monkeypatch.setattr(initialize, "_set_random_seed", seeds)
     for name in (
-        "init_persistent_async_worker",
         "initialize_rerun_state_machine",
         "_init_autoresume",
         "_compile_dependencies",
@@ -301,8 +301,7 @@ def test_distributed_training_services_require_explicit_opt_in(
     args = parser.parse_args([])
     args.rank = 0
     args.world_size = 1
-    args.async_save = False  # Deliberately stale; cfg.checkpoint owns the worker policy.
-    args.use_persistent_ckpt_worker = False
+    args.apply_rope_fusion = False  # This test exercises service startup without TE kernels.
     args.tp_comm_overlap = not native_model
     args.num_layers, args.hidden_size, args.num_attention_heads = 4, 128, 8
     args.params_dtype = torch.float32
@@ -312,8 +311,6 @@ def test_distributed_training_services_require_explicit_opt_in(
     monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", args)
     run_config.train.micro_batch_size = 3
     model_config_cls = LLaVAModelConfig if vlm else GPTModelConfig
-    run_config.checkpoint.async_save = True
-    run_config.checkpoint.use_persistent_ckpt_worker = True
     if native_model:
         run_config.model = model_config_cls(
             transformer=TransformerConfig(
@@ -344,7 +341,6 @@ def test_distributed_training_services_require_explicit_opt_in(
     monkeypatch.setattr(run_config, "finalize", finalize_config)
     for name in (
         "initialize_runtime_services",
-        "init_persistent_async_worker",
         "initialize_rerun_state_machine",
         "_initialize_distributed",
         "_set_random_seed",
@@ -363,7 +359,6 @@ def test_distributed_training_services_require_explicit_opt_in(
     assert events == [
         "finalize_config",
         "initialize_runtime_services",
-        "init_persistent_async_worker",
         "initialize_rerun_state_machine",
         "_initialize_distributed",
         "_set_random_seed",

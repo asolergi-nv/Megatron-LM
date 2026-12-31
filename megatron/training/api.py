@@ -27,8 +27,7 @@ def pretrain(
     with datasets and dataloaders described by ``config.data``. The VLM step
     reads on TP rank zero of each pipeline stage and broadcasts within TP. Custom
     model providers use ``megatron.training.training.pretrain`` directly.
-    Config-only checkpoint save/resume currently supports ``torch_dist``;
-    legacy CLI MoE upcycling is not supported by this entrypoint.
+    Checkpoint save and resume support dense GPT with distributed Adam.
     Online/offline distillation requires a custom forward step; the built-in
     LLM and VLM steps support ordinary language-model loss only.
 
@@ -44,8 +43,8 @@ def pretrain(
         raise TypeError("This entrypoint requires a GPTModelConfig or HybridModelConfig")
     if config.data.dataset is None:
         raise ValueError("Config-driven pretraining requires config.data.dataset")
-    if config.checkpoint.ckpt_format != "torch_dist":
-        raise ValueError("Config-only pretraining currently supports torch_dist checkpoints")
+    if config.checkpoint.ckpt_format != "dcp":
+        raise ValueError("Config-only pretraining requires native DCP checkpoints")
     from megatron.training.forward_steps.vlm_step import forward_step as vlm_step
 
     step = forward_step_func
