@@ -1428,8 +1428,7 @@ class TestMuonOptimizerMultiRank:
 
         # Test creating the optimizer
         optimizer = get_megatron_optimizer(
-            config=optimizer_config, model_chunks=[model], use_gloo_process_groups=True
-        )
+            config=optimizer_config, model_chunks=[model]        )
 
         # Test basic properties
         assert optimizer is not None, "Optimizer should not be None"
@@ -1536,14 +1535,12 @@ class TestMuonOptimizerMultiRank:
             get_megatron_optimizer(
                 config=optimizer_config,
                 model_chunks=[model],
-                use_gloo_process_groups=False,
                 pg_collection=None,
             )
 
         optimizer = get_megatron_optimizer(
             config=optimizer_config,
             model_chunks=[model],
-            use_gloo_process_groups=False,
             pg_collection=_optimizer_process_groups(),
         )
         raw_optimizers = [
@@ -1608,7 +1605,6 @@ class TestMuonOptimizerMultiRank:
             ),
             [model],
             pg_collection=_optimizer_process_groups(),
-            use_gloo_process_groups=False,
         )
         (wrapper,) = optimizer.chained_optimizers
         assert isinstance(wrapper, MuonHFloat16Optimizer if bf16 else MuonHFP32Optimizer)
@@ -1639,45 +1635,6 @@ class TestMuonOptimizerMultiRank:
             model.module.weight.float().norm(), restored_radius, rtol=0.01, atol=0
         )
 
-    def test_hyperball_fp32_layer_wise_checkpoint_restores_momentum(self, tmp_path_dist_ckpt):
-        """Restore FP32 momentum on its owner and empty optimizer state on the other ranks."""
-        from megatron.core.dist_checkpointing import ShardedTensor, load, save
-        from tests.unit_tests.dist_checkpointing import TempNamedDir
-
-        model = self.create_ddp_model_for_layerwise(nn.Linear(16, 16, bias=False, device="cuda"))
-        optimizer = get_megatron_optimizer(
-            OptimizerConfig(
-                optimizer="muon_h",
-                use_layer_wise_distributed_optimizer=True,
-                bf16=False,
-                lr=0.01,
-                weight_decay=0,
-                clip_grad=0,
-            ),
-            [model],
-            pg_collection=_optimizer_process_groups(),
-            use_gloo_process_groups=False,
-        )
-        model.zero_grad_buffer()
-        model(torch.eye(16, device="cuda")).sum().backward()
-        model.finish_grad_sync()
-        assert optimizer.step()[0]
-        raw = optimizer.chained_optimizers[0].optimizer
-        expected = {p: state["momentum_buffer"].clone() for p, state in raw.state.items()}
-        model_state = {"weight": ShardedTensor.from_rank_offsets("weight", model.module.weight)}
-        with TempNamedDir(tmp_path_dist_ckpt / "muon_h_fp32") as ckpt_dir:
-            save(optimizer.sharded_state_dict(model_state), ckpt_dir)
-            raw.state.clear()
-            raw.param_groups[0]["lr"] = 0.0
-            template = optimizer.sharded_state_dict(model_state, is_loading=True)
-            optimizer.load_state_dict(load(template, ckpt_dir))
-
-        assert raw.param_groups[0]["lr"] == 0.01
-        assert not raw._hyperball_radii
-        assert raw.state.keys() == expected.keys()
-        for p, momentum in expected.items():
-            torch.testing.assert_close(raw.state[p]["momentum_buffer"], momentum)
-
     def test_get_megatron_optimizer_layer_wise(self):
         """Test get_megatron_optimizer with layer-wise distributed optimizer."""
         model = Net().bfloat16().cuda()
@@ -1700,8 +1657,7 @@ class TestMuonOptimizerMultiRank:
 
         # use_layer_wise_distributed_optimizer=True triggers LayerWiseDistributedOptimizer
         optimizer = get_megatron_optimizer(
-            config=optimizer_config, model_chunks=[model], use_gloo_process_groups=True
-        )
+            config=optimizer_config, model_chunks=[model]        )
 
         # Verify it's a LayerWiseDistributedOptimizer
         from megatron.core.optimizer.layer_wise_optimizer import LayerWiseDistributedOptimizer
@@ -2357,8 +2313,7 @@ class TestMuonCoefficientTypeMultiRank:
         )
 
         optimizer = get_megatron_optimizer(
-            config=optimizer_config, model_chunks=[model], use_gloo_process_groups=True
-        )
+            config=optimizer_config, model_chunks=[model]        )
 
         assert optimizer is not None
 
@@ -2721,8 +2676,7 @@ class TestAdaptiveMuonOptimizerMultiRank:
         )
 
         optimizer = get_megatron_optimizer(
-            config=optimizer_config, model_chunks=[model], use_gloo_process_groups=True
-        )
+            config=optimizer_config, model_chunks=[model]        )
 
         assert optimizer is not None
         assert hasattr(optimizer, 'param_groups')
@@ -3028,8 +2982,7 @@ class TestSoapOptimizerMultiRank:
         )
 
         optimizer = get_megatron_optimizer(
-            config=optimizer_config, model_chunks=[model], use_gloo_process_groups=True
-        )
+            config=optimizer_config, model_chunks=[model]        )
 
         assert optimizer is not None, "Optimizer should not be None"
         assert hasattr(optimizer, 'param_groups'), "Optimizer should have param_groups"

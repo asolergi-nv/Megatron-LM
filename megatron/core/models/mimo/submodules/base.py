@@ -9,7 +9,6 @@ import torch.nn as nn
 
 from megatron.core._rank_utils import warn_single_rank
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
-from megatron.core.transformer.utils import sharded_state_dict_default
 
 # Initialize logger
 logger = logging.getLogger(__name__)
@@ -72,31 +71,6 @@ class ModalitySubmodules(ABC, nn.Module):
             "ModalitySubmodules is experimental and still under active development. "
             "The API may change without notice in future releases."
         )
-
-    def sharded_state_dict(self, prefix='', sharded_offsets=(), metadata=None):
-        """Iterate into ModuleDict/ModuleList children for TP-aware checkpointing.
-
-        Injects dp_cp_group from pg_collection into metadata to avoid
-        parallel_state global fallback in ensure_metadata_has_dp_cp_group.
-        """
-        if self.pg_collection is not None:
-            assert (
-                hasattr(self.pg_collection, 'dp_cp') and self.pg_collection.dp_cp is not None
-            ), "pg_collection is missing dp_cp group"
-            metadata = dict(metadata) if metadata else {}
-            metadata['dp_cp_group'] = (
-                getattr(self.pg_collection, 'dp_cp_gtp_remat', None) or self.pg_collection.dp_cp
-            )
-
-        sharded_sd = {}
-        for name, container in self.named_children():
-            for sub_name, module in container.named_children():
-                sharded_sd.update(
-                    sharded_state_dict_default(
-                        module, f'{prefix}{name}.{sub_name}.', sharded_offsets, metadata
-                    )
-                )
-        return sharded_sd
 
     @property
     def is_first_stage(self) -> bool:

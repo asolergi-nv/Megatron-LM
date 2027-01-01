@@ -50,7 +50,6 @@ def test_serving_and_rl_build_shard_models_with_global_parallel_args(monkeypatch
         args.padded_vocab_size = 1024
         args.load = "unused-test-checkpoint"
         run_config.checkpoint.load = args.load
-        args.inference_ckpt_non_strict = False
         args.inference_dynamic_batching_enable_prefix_caching = True
         args.inference_shards = "tp=1,role=prefill+tp=1,role=decode"
         args.use_tp_pp_dp_mapping = False
@@ -58,7 +57,7 @@ def test_serving_and_rl_build_shard_models_with_global_parallel_args(monkeypatch
         model_parallel_cuda_manual_seed(123)
         monkeypatch.setattr(utils, "get_args", lambda: args)
         load = Mock()
-        monkeypatch.setattr(utils, "load_checkpoint", load)
+        monkeypatch.setattr(utils, "load_weights", load)
         tokenizer_cfg = tokenizer_config_from_args(args)
         run_config.tokenizer = tokenizer_cfg
         serving = utils.get_model_for_inference(pg_collection=pg, checkpoint_group=pg.mp)
@@ -89,7 +88,7 @@ def test_serving_and_rl_build_shard_models_with_global_parallel_args(monkeypatch
             assert torch.isfinite(output).all()
         assert args.tensor_model_parallel_size == args.pipeline_model_parallel_size == 2
         assert training_config.transformer.tensor_model_parallel_size == 2
-        assert load.call_args.kwargs["tp_group"] is pg.tp
+        assert load.call_args.kwargs["process_group"] is pg.mp
     finally:
         Utils.destroy_model_parallel()
 
@@ -192,33 +191,6 @@ def test_shard_builder_keeps_replica_process_group(monkeypatch):
     assert shards[1].pg_collection is None
     assert shards[1].process_group is None
     assert [call.kwargs["ranks"] for call in new_group.call_args_list] == [[0, 1], [2, 3]]
-
-
-def test_checkpoint_prefix_warning_uses_replica_group(monkeypatch, caplog):
-    from megatron.inference import utils
-
-    group = Mock(name="checkpoint_group")
-    args = SimpleNamespace(checkpoint_model_prefix="model.")
-    checkpoint = SimpleNamespace(ckpt_step=1, load="checkpoint")
-    world_size = Mock(return_value=1)
-    rank = Mock(return_value=0)
-    gather = Mock(side_effect=lambda output, keys, **kwargs: output.__setitem__(0, keys))
-    monkeypatch.setattr(utils.torch.distributed, "get_world_size", world_size)
-    monkeypatch.setattr(utils.torch.distributed, "get_rank", rank)
-    monkeypatch.setattr(utils.torch.distributed, "all_gather_object", gather)
-    monkeypatch.setattr(utils, "get_loaded_iteration", lambda: 1)
-    monkeypatch.setattr(
-        utils.dist_checkpointing,
-        "load_tensors_metadata",
-        lambda path: {"model.weight": None, "model.unused": None},
-    )
-
-    utils._warn_on_unloaded_checkpoint_tensors(args, checkpoint, {"model.weight"}, group)
-
-    world_size.assert_called_once_with(group)
-    rank.assert_called_once_with(group)
-    gather.assert_called_once_with([["model.weight"]], ["model.weight"], group=group)
-    assert "model.unused" in caplog.text
 
 
 def test_shard_spec_objects_match_string_parsing():

@@ -8,7 +8,6 @@ import pytest
 import torch
 
 from megatron.core import parallel_state
-from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedTensor
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.inference.contexts import StaticInferenceContext
 from megatron.core.inference.utils import InferenceMode
@@ -421,47 +420,6 @@ class TestParallelTransformerLayer:
                 )
             finally:
                 parallel_state.set_pipeline_model_parallel_rank(original_get_pipeline_rank)
-
-    @pytest.mark.parametrize('order', ['tp-pp-dp', 'tp-dp-pp'])
-    @pytest.mark.parametrize('tp_pp', [(4, 2), (1, 1), (8, 1), (2, 2)])
-    def test_sharded_state_dict(self, tp_pp, order):
-        Utils.destroy_model_parallel()
-        Utils.initialize_model_parallel(*tp_pp, order=order)
-
-        model_parallel_cuda_manual_seed(123)
-        transformer_config = TransformerConfig(
-            num_layers=2, hidden_size=128, num_attention_heads=8, use_cpu_initialization=True
-        )
-        parallel_transformer_layer = TransformerLayer(
-            transformer_config, get_gpt_layer_with_transformer_engine_submodules()
-        )
-
-        sharded_state_dict = parallel_transformer_layer.sharded_state_dict()
-
-        extra_states = {k: v for k, v in sharded_state_dict.items() if k.endswith('extra_state')}
-        sharded_tensors = {
-            k: v for k, v in sharded_state_dict.items() if not k.endswith('extra_state')
-        }
-        assert all(isinstance(t, ShardedObject) for t in extra_states.values())
-        assert all(isinstance(t, ShardedTensor) for t in sharded_tensors.values())
-
-        # Test all local shapes
-        tensor_local_shapes = {k: v.local_shape for k, v in sharded_tensors.items()}
-        tp_size = parallel_state.get_tensor_model_parallel_world_size()
-        assert tensor_local_shapes == get_tensor_shapes_for_tp(transformer_config, tp_size)
-
-        # Test all global shapes. Prepend num layers in front of expected shapes
-        tensor_global_shapes = {k: v.global_shape for k, v in sharded_tensors.items()}
-        expected_global_shapes = get_tensor_shapes_for_tp(transformer_config, 1)
-        assert tensor_global_shapes == expected_global_shapes
-
-        # Test ShardedTensor keys
-        for state_dict_key, sh_ten in sharded_tensors.items():
-            assert state_dict_key == sh_ten.key
-
-        Utils.destroy_model_parallel()
-        Utils.initialize_model_parallel(1, 1)
-
 
 def get_tensor_shapes_for_tp(transformer_config, tp_size):
     hs = transformer_config.hidden_size

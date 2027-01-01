@@ -452,26 +452,6 @@ class TestAttentionOutputGateBias:
         # Each head contributes 3 * 2 * 4 terms with sigmoid'(0) = 1/4.
         torch.testing.assert_close(mod.bias.grad, torch.full((4,), 6.0))
 
-    @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires distributed CUDA setup")
-    def test_sharded_state_dict_tp_axis(self):
-        """TP=1: one shard and a distinct replica id for every DP rank."""
-        from megatron.core import parallel_state
-
-        teardown = _distributed_context()
-        try:
-            mod = AttentionOutputGateBias(self._cfg(), 4)
-            ((key, tensor),) = mod.sharded_state_dict(
-                prefix="decoder.layers.0.self_attention.output_gate_bias."
-            ).items()
-            assert key == "decoder.layers.0.self_attention.output_gate_bias.bias"
-            assert tuple(tensor.global_shape) == (4,)
-            assert tensor.axis_fragmentations[0] == 1
-            dp_rank = parallel_state.get_data_parallel_rank(with_context_parallel=True)
-            assert tuple(tensor.replica_id) == (0, 0, dp_rank)
-        finally:
-            teardown()
-
-
 # ---------------------------------------------------------------------------
 # Sandwich norms and depth-scaled residuals
 # ---------------------------------------------------------------------------
@@ -1093,8 +1073,6 @@ class TestDistributedOptimizerGroupIndexMap:
                 model_chunks=[SimpleNamespace(ddp_config=DistributedDataParallelConfig())],
                 per_model_buffers={},
                 data_parallel_group=torch.distributed.group.WORLD,
-                data_parallel_group_gloo=None,
-                data_parallel_group_idx=0,
                 distributed_optimizer_instance_id=0,
             )
             assert optimizer.is_stub_optimizer

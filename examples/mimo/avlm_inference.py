@@ -1,24 +1,25 @@
 import argparse
+import io
 import os
 from pathlib import Path
 from typing import Union
 
+import numpy as np
+
 # hf path
 import requests
+import scipy.signal as signal
+import soundfile as sf
 import torch
 from PIL import Image
-from transformers import AutoProcessor
-from transformers import AutoTokenizer
-import soundfile as sf
-import io
-import numpy as np
-import scipy.signal as signal
+from transformers import AutoProcessor, AutoTokenizer
 
-from examples.mimo.model_providers.llava_avlm import model_provider_llava_avlm
-from megatron.core import dist_checkpointing, parallel_state, tensor_parallel
-from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-from megatron.training import print_rank_0
 from examples.mimo.data.utils.calculate_audio_tokens import calculate_num_audio_tokens
+from examples.mimo.model_providers.llava_avlm import model_provider_llava_avlm
+from megatron.core import parallel_state, tensor_parallel
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.training.checkpointing import load_weights
+
 
 def init_distributed(tp_size: int = 1, pp_size: int = 1):
     if torch.distributed.is_initialized():
@@ -217,26 +218,7 @@ def load_distributed_checkpoint(model: torch.nn.Module, ckpt_dir: str):
         raise FileNotFoundError(f"Checkpoint directory does not exist: {ckpt_dir}")
 
 
-    template_sd = {"model": model.sharded_state_dict()}
-
-    loaded_sd = dist_checkpointing.load(template_sd, ckpt_dir)
-
-    model_state_dict = loaded_sd["model"]
-    incompat = model.load_state_dict(model_state_dict, strict=False)
-
-    missing = [k for k in incompat.missing_keys if "extra_state" not in k]
-    unexpected = [k for k in incompat.unexpected_keys if "extra_state" not in k]
-    if missing or unexpected:
-        print_rank_0(
-            f"[Rank {torch.distributed.get_rank() if torch.distributed.is_initialized() else 0}] "
-            f"Checkpoint loaded with mismatches. Missing: {missing}, Unexpected: {unexpected}"
-        )
-
-    print_rank_0(
-        f"[Rank {torch.distributed.get_rank() if torch.distributed.is_initialized() else 0}] "
-        f"Successfully loaded checkpoint from {ckpt_dir}"
-    )
-
+    load_weights(model, ckpt_dir)
     return model
 
 

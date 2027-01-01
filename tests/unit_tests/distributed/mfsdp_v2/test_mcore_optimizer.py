@@ -105,7 +105,6 @@ def test_mcore_muon_adam_losses(distributed_setup, pg_collection, dtype: torch.d
     reference_optimizer = get_megatron_optimizer(
         optimizer_config,
         [reference_model],
-        use_gloo_process_groups=False,
         pg_collection=pg_collection,
     )
 
@@ -124,7 +123,7 @@ def test_mcore_muon_adam_losses(distributed_setup, pg_collection, dtype: torch.d
         pg_collection=pg_collection,
     )
     optimizer = get_megatron_optimizer(
-        optimizer_config, [model], use_gloo_process_groups=False, pg_collection=pg_collection
+        optimizer_config, [model], pg_collection=pg_collection
     )
     assert isinstance(optimizer, ChainedOptimizer)
     assert len(optimizer.chained_optimizers) == 2

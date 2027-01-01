@@ -81,12 +81,6 @@ class _BaseDataParallel(MegatronModule):
         """
         return self.module.state_dict(prefix=prefix, keep_vars=keep_vars, destination=destination)
 
-    def state_dict_for_save_checkpoint(self, prefix='', keep_vars=False):
-        """
-        Returns wrapped module's state_dict for checkpoint saving.
-        """
-        return self.module.state_dict_for_save_checkpoint(prefix=prefix, keep_vars=keep_vars)
-
     def load_state_dict(self, state_dict, strict=True):
         """
         Copies parameters and buffers from state_dict into the wrapped module and its

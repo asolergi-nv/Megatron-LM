@@ -29,8 +29,6 @@ from torch import Tensor, nn
 from megatron.bridge.models.qwen.qwen3.modeling.transformer_config import Qwen3VLTransformerConfig
 from megatron.bridge.models.qwen.qwen3.modeling.utils import Qwen3VLVisionPatchMerger
 from megatron.core import tensor_parallel
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict
-from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.enums import Fp8Recipe
 from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.inference.contexts import BaseInferenceContext
@@ -40,8 +38,6 @@ from megatron.core.quantization.context import get_quantization_context
 from megatron.core.quantization.utils import is_quantization_enabled
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_block import TransformerBlock, TransformerBlockSubmodules
-from megatron.core.transformer.transformer_layer import get_transformer_layer_offset
-from megatron.core.transformer.utils import sharded_state_dict_default
 from megatron.core.utils import WrappedTensor, deprecate_inference_params, make_viewless_tensor
 
 try:
@@ -400,95 +396,6 @@ class Qwen3VLVisionTransformerBlock(TransformerBlock):
             hidden_states = hidden_states.clone()
 
         return hidden_states, deepstack_feature_lists
-
-    def sharded_state_dict(
-        self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict = None
-    ) -> ShardedStateDict:
-        """
-        Generate a sharded state dictionary for the transformer block.
-
-        Args:
-            prefix (str, optional): Prefix to be added to all keys in the state dict.
-                Defaults to an empty string.
-            sharded_offsets (tuple, optional): Tuple of sharding offsets.
-            metadata (dict, optional): Additional metadata for sharding.
-                Can specify if layers are non-homogeneous. Defaults to None.
-
-        Returns:
-            ShardedStateDict: A dictionary containing the sharded state of the model.
-        """
-        assert not sharded_offsets, "Unexpected sharded offsets"
-        non_homogeneous_layers = metadata is not None and metadata.get(
-            "non_homogeneous_layers", False
-        )
-        if self.config.hetereogenous_dist_checkpoint:
-            non_homogeneous_layers = True
-
-        if isinstance(self.config.moe_layer_freq, int):
-            if self.config.moe_layer_freq > 1:
-                non_homogeneous_layers = True
-        elif isinstance(self.config.moe_layer_freq, list):
-            non_homogeneous_layers = True
-
-        if self.config.heterogeneous_block_specs:
-            non_homogeneous_layers = True
-
-        sharded_state_dict = {}
-
-        layer_prefix = f"{prefix}layers."
-        num_layers = self.config.num_layers
-        for layer in self.layers:
-            offset = get_transformer_layer_offset(
-                self.config, self.vp_stage, pp_rank=self.pp_group.rank()
-            )
-
-            global_layer_offset = layer.layer_number - 1  # self.layer_number starts at 1
-            state_dict_prefix = f"{layer_prefix}{global_layer_offset - offset}."  # module list index in TransformerBlock # pylint: disable=line-too-long
-            if non_homogeneous_layers:
-                sharded_prefix = f"{layer_prefix}{global_layer_offset}."
-                sharded_pp_offset = []
-            else:
-                sharded_prefix = layer_prefix
-                sharded_pp_offset = [
-                    (0, global_layer_offset, num_layers)
-                ]  # PP sharding offset for ShardedTensors
-            layer_sharded_state_dict = layer.sharded_state_dict(
-                state_dict_prefix, sharded_pp_offset, metadata
-            )
-            replace_prefix_for_sharding(layer_sharded_state_dict, state_dict_prefix, sharded_prefix)
-
-            sharded_state_dict.update(layer_sharded_state_dict)
-
-        len_deepstack = len(self.deepstack_merger_list)
-        deepstack_prefix = f"{prefix}deepstack_merger_list."
-        for global_layer_offset, layer in enumerate(self.deepstack_merger_list):
-            state_dict_prefix = f"{deepstack_prefix}{global_layer_offset}."  # module list index in TransformerBlock # pylint: disable=line-too-long
-            if non_homogeneous_layers:
-                sharded_prefix = f"{deepstack_prefix}{global_layer_offset}."
-                sharded_pp_offset = []
-            else:
-                sharded_prefix = deepstack_prefix
-                sharded_pp_offset = [
-                    (0, global_layer_offset, len_deepstack)
-                ]  # PP sharding offset for ShardedTensors
-            layer_sharded_state_dict = layer.sharded_state_dict(
-                state_dict_prefix, sharded_pp_offset, metadata
-            )
-            replace_prefix_for_sharding(layer_sharded_state_dict, state_dict_prefix, sharded_prefix)
-
-            sharded_state_dict.update(layer_sharded_state_dict)
-
-        # Add modules other than self.layers
-        for name, module in self.named_children():
-            if module is not self.layers and module is not self.deepstack_merger_list:
-                sharded_state_dict.update(
-                    sharded_state_dict_default(
-                        module, f"{prefix}{name}.", sharded_offsets, metadata
-                    )
-                )
-
-        return sharded_state_dict
-
 
 class Qwen3VLTransformerBlock(TransformerBlock):
     """

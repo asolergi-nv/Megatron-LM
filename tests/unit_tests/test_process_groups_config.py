@@ -38,8 +38,7 @@ class TestProcessGroupsConfig:
         chunk = mocker.Mock(ddp_config=ddp_config)
         ddp_groups = ProcessGroupCollection.setup_process_groups_for_ddp(pg, config, ddp_config)
         optimizer_groups = ProcessGroupCollection.setup_process_groups_for_optimizer(
-            pg, [chunk], use_gloo_process_groups=False
-        )
+            pg, [chunk]        )
         for groups in (ddp_groups, optimizer_groups):
             assert groups["dp_cp_group"] is replicas
             assert groups["intra_dp_cp_group"] is replicas
@@ -73,8 +72,7 @@ class TestProcessGroupsConfig:
         else:
             chunk = mocker.Mock(spec=[])
         groups = ProcessGroupCollection.setup_process_groups_for_optimizer(
-            pg, [chunk], use_gloo_process_groups=False
-        )
+            pg, [chunk]        )
         assert groups["intra_dist_opt_group"] is intra_dist_opt
 
     def test_transformer_process_groups(self, mocker):

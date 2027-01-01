@@ -31,10 +31,8 @@ import numpy
 import torch
 
 from megatron.core import config
-from megatron.core._rank_utils import (  # pylint: disable=unused-import
-    log_single_rank,
-    set_default_log_ranks,
-)
+from megatron.core._rank_utils import log_single_rank
+from megatron.core._rank_utils import set_default_log_ranks as set_default_log_ranks
 from megatron.core.package_info import __version__ as mcore_version
 
 try:
@@ -46,7 +44,6 @@ except ImportError:
     HAVE_DTENSOR = False
 
 from megatron.core import parallel_state
-from megatron.core.dist_checkpointing.mapping import ShardedTensor, set_checkpoint_parameter_id
 
 try:
     from packaging.version import InvalidVersion
@@ -1220,128 +1217,6 @@ def check_param_hashes_across_dp_replicas(
     return all_param_hashes_match
 
 
-def make_tp_sharded_tensor_for_checkpoint(
-    tensor, key, tp_axis=0, replica_id=None, prepend_offsets=(), **kwargs
-):
-    """Helper for instantiating a ShardedTensor where the `tp_axis` dimension
-    is sharded across TP group.
-
-    Optionally, can provide offsets which prepend new dimensions to the tensor.
-
-    Args:
-        tensor: Tensor to shard
-        key: Key for the sharded tensor
-        tp_axis: Axis to shard across tensor parallel group (default: 0)
-        replica_id: Replica ID for the tensor (default: None)
-        prepend_offsets: Offsets to prepend to tensor dimensions (default: ())
-        **kwargs: Additional arguments. May include:
-            - tp_group: Tensor parallel group (default: None, falls back to parallel_state)
-            - dp_cp_group: Data parallel + context parallel group
-              (default: None, falls back to parallel_state)
-    """
-    # Pop group parameters from kwargs
-    tp_group = kwargs.pop('tp_group', None)
-    dp_cp_group = kwargs.pop('dp_cp_group', None)
-
-    prepend_axis_num = len(prepend_offsets)
-
-    new_offsets = []
-
-    # Get groups with fallback to parallel_state
-    if tp_group is None and dp_cp_group is None:
-        tp_group = parallel_state.get_tensor_model_parallel_group()
-        dp_cp_group = parallel_state.get_data_parallel_group(with_context_parallel=True)
-
-    # Use local get_pg_rank and get_pg_size functions
-    tp_rank = get_pg_rank(tp_group)
-    dp_rank = get_pg_rank(dp_cp_group)
-    tp_size = get_pg_size(tp_group)
-    dp_size = get_pg_size(dp_cp_group)
-    dp_replica_id = get_pg_rank(dp_cp_group)
-
-    new_offsets.append((tp_axis + prepend_axis_num, tp_rank, tp_size))
-
-    is_torch_fsdp2_param = (
-        hasattr(tensor, "is_torch_fsdp2_param") and HAVE_DTENSOR and isinstance(tensor, DTensor)
-    )
-    if is_torch_fsdp2_param:
-        # When using FSDP2, every DP shard is a main replica.
-        dp_replica_id = 0
-        tensor = tensor._local_tensor
-
-        if tp_axis == 0:
-            # both FSDP2 and TP shards axis 0
-            # default MCore uses tp-cp-ep-dp-pp
-            # FSDP2 is compatibile with TP, CP
-            new_offsets[0] = (prepend_axis_num, tp_rank * dp_size + dp_rank, tp_size * dp_size)
-        else:
-            # FSDP2 shards axis 0 and TP shards some other axis
-            new_offsets.append((prepend_axis_num, dp_rank, dp_size))
-
-    gtp_pad_length = 0  # overwritten below for GTP params
-
-    # GTP: a GTP param additionally shards out_features (axis 0) by 1/gtp_remat. Layer that
-    # split onto TP offset — mirrors make_sharded_tensors_for_checkpoint_with_gtp_remat so direct
-    # callers (e.g. VocabParallelEmbedding, which can't use that wrapper because it needs
-    # allow_shape_mismatch) still save GTP weights with correct global offsets/shape.
-    from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
-
-    if HAVE_GTP:
-        from megatron.core.fp8_utils import is_float8tensor
-        from megatron.core.tensor_parallel.gtp_api import (
-            apply_gtp_checkpoint_offsets,
-            dequantize_gtp_native_fp8,
-            gtp_replica_rank,
-            is_gtp_param,
-        )
-
-        if is_gtp_param(tensor):
-            apply_gtp_checkpoint_offsets(
-                tensor,
-                new_offsets,
-                tp_axis=tp_axis,
-                tp_rank=tp_rank,
-                tp_size=tp_size,
-                prepend_axis_num=prepend_axis_num,
-            )
-            # Elect the writer over the gtp_remat-EXCLUDED DP group (its true replicas): the
-            # group stamped on the param by the caller's pg_collection, else the MPU globals.
-            dp_replica_id = gtp_replica_rank(tensor)
-            gtp_pad_length = getattr(tensor, "pad_length", 0)
-            # Native-FP8 GTP shard: the param IS a QuantizedTensor (reports a fake BF16 dtype
-            # over FP8 bytes). Dequantize to real BF16 so the checkpoint stores portable
-            # high-precision values, not raw FP8 bytes mislabeled as BF16. Offsets above were
-            # already read from the FP8 param's GTP attrs; shape is preserved by dequantize.
-            # dequantize_gtp_native_fp8 also handles older TE releases that reject subclasses.
-            if is_float8tensor(tensor):
-                fp8_param = tensor
-                tensor = dequantize_gtp_native_fp8(tensor)
-                set_checkpoint_parameter_id(tensor, fp8_param)
-                # Keep the legacy backlink for existing GTP checkpoint consumers.
-                tensor._gtp_dequant_src = fp8_param
-
-    if replica_id is None:
-        replica_id = (0, 0, dp_replica_id)
-
-    sharded_tensor = ShardedTensor.from_rank_offsets(
-        key,
-        tensor,
-        *prepend_offsets,
-        *new_offsets,
-        replica_id=replica_id,
-        prepend_axis_num=prepend_axis_num,
-        **kwargs,
-    )
-    if is_torch_fsdp2_param:
-        # Marker used downstream for FSDP2-related logic, such as TP-DP
-        # sharding / loading for non-trivial parameters like SwiGLU.
-        sharded_tensor.is_torch_fsdp2_param = is_torch_fsdp2_param
-    # Plain attribute (not a ShardedTensor field, so DCP never serializes it): global_shape minus
-    # this gives the true unpadded dim0. Read later by grant_shape_mismatch_for_gtp_padding.
-    sharded_tensor.gtp_pad_length = gtp_pad_length
-    return sharded_tensor
-
-
 def resolve_gtp_pad_for_alignment(*, fp4=False, fp8_recipe=None, fp8=False):
     """Map a training recipe to the GTP dim-0 alignment tile size.
 
@@ -1360,154 +1235,9 @@ def resolve_gtp_pad_for_alignment(*, fp4=False, fp8_recipe=None, fp8=False):
     return 1
 
 
-def grant_shape_mismatch_for_gtp_padding(
-    sharded_state_dict, checkpoint_dir, pad_for_alignment, sharded_strategy=None
-):
-    """Decide, per tensor, whether a checkpoint-vs-expected shape mismatch is GTP padding.
-
-    Reads the checkpoint's real on-disk shape and sets ``allow_shape_mismatch`` for every
-    tensor, GTP-tagged or plain -- narrowing GTP's blanket bypass to real padding, and letting a
-    non-GTP load recognize a GTP-padded checkpoint. A tensor that already has the flag set to
-    ``True`` is left untouched (granted for an unrelated reason, e.g. vocab padding).
-
-    The other 3 of these 4 (save, load) padding combinations can produce a shape difference
-    (an equal size always short-circuits below, regardless of cell)::
-
-        save \\ load     no pad              pads
-        no pad           declared==expected  declared(==dim0_unpadded) < expected
-        pads             declared > expected declared != expected (different pad amounts)
-
-    ``pad_for_alignment`` must come from the caller (the training recipe), not ``GTP_CONFIG`` --
-    that global is only set when GTP is active in *this* process.
-
-    ``sharded_strategy`` reads the checkpoint metadata; pass the strategy of the load that follows
-    so that both share its metadata cache. Defaults to the default load strategy.
-    """
-    from megatron.core.dist_checkpointing.dict_utils import nested_values
-
-    sharded_tensors = [v for v in nested_values(sharded_state_dict) if isinstance(v, ShardedTensor)]
-    if not sharded_tensors:
-        return
-
-    try:
-        from megatron.core.dist_checkpointing.serialization import load_tensors_metadata
-
-        checkpoint_metadata = load_tensors_metadata(str(checkpoint_dir), sharded_strategy)
-    except Exception as e:  # noqa: BLE001
-        logger.warning(
-            f"grant_shape_mismatch_for_gtp_padding: could not read metadata, "
-            f"skipping GTP padding check: {e}"
-        )
-        return
-
-    for sh_ten in sharded_tensors:
-        if sh_ten.allow_shape_mismatch:
-            continue  # already granted for an unrelated reason (e.g., vocab padding)
-        if sh_ten.key not in checkpoint_metadata:
-            continue  # let the normal load path raise its own "key missing" error
-        ckpt_shape = checkpoint_metadata[sh_ten.key].global_shape
-        # The GTP-padded axis is dim0 of the WEIGHT, not necessarily index 0 of global_shape --
-        # e.g. a PP-layer axis prepended via prepend_offsets/sharded_offsets shifts it to
-        # prepend_axis_num. The checkpoint-side ShardedTensor is metadata-only (its own
-        # prepend_axis_num is meaningless, always 0), so index both shapes by the live tensor's.
-        axis0 = sh_ten.prepend_axis_num
-        if axis0 >= len(ckpt_shape):
-            continue  # axis layout mismatch -- not a shape this function understands
-        ckpt_dim0 = int(ckpt_shape[axis0])
-        required_dim0 = int(sh_ten.global_shape[axis0])
-        if ckpt_dim0 == required_dim0:
-            continue  # no difference -- nothing to fix
-        dim0_unpadded = required_dim0 - int(getattr(sh_ten, "gtp_pad_length", 0))
-        # Valid padding: either an unpadded save (ckpt_dim0 == dim0_unpadded exactly), or an
-        # alignment-padded one (ckpt_dim0 a multiple of pad_for_alignment). At
-        # pad_for_alignment == 1 (bf16) every integer is "a multiple", so that disjunct is gated
-        # off there -- otherwise any ckpt_dim0 >= required_dim0 would pass as "padding".
-        is_valid_padding = ckpt_dim0 == dim0_unpadded or (
-            pad_for_alignment > 1 and ckpt_dim0 % pad_for_alignment == 0
-        )
-        # Padding only ever adds rows, so also require ckpt_dim0 >= dim0_unpadded.
-        sh_ten.allow_shape_mismatch = ckpt_dim0 >= dim0_unpadded and is_valid_padding
-
-
-def make_sharded_tensor_for_checkpoint(tensor, key, prepend_offsets=(), replica_id=None, **kwargs):
-    """Helper for instantiating a non-sharded ShardedTensor (replicated across TP and DP group).
-
-    Optionally, can provide offsets which prepend new dimensions to the tensor.
-
-    Keyword Args:
-        tensor: Tensor to create sharded tensor for
-        key: Key for the sharded tensor
-        prepend_offsets: Offsets to prepend to tensor dimensions (default: ())
-        replica_id: Replica ID for the tensor (default: None)
-        **kwargs: Additional arguments. May include:
-            - tp_group: Tensor parallel group (default: None, falls back to parallel_state)
-            - dp_cp_group: Data parallel + context parallel group
-              (default: None, falls back to parallel_state)
-    """
-    # Sanity guard.
-    from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
-
-    if HAVE_GTP:
-        from megatron.core.tensor_parallel.gtp_api import is_gtp_param
-
-        assert not is_gtp_param(tensor), (
-            f"GTP weight-remat param '{key}' reached make_sharded_tensor_for_checkpoint (the "
-            "replicated path); route GTP-sharded weights through "
-            "make_tp_sharded_tensor_for_checkpoint or make_sharded_tensors_for_checkpoint instead."
-        )
-
-    # Pop group parameters from kwargs
-    tp_group = kwargs.pop('tp_group', None)
-    dp_cp_group = kwargs.pop('dp_cp_group', None)
-
-    prepend_axis_num = len(prepend_offsets)
-
-    new_offsets = []
-
-    # Get groups with fallback to parallel_state
-    if tp_group is None and dp_cp_group is None:
-        tp_group = parallel_state.get_tensor_model_parallel_group()
-        dp_cp_group = parallel_state.get_data_parallel_group(with_context_parallel=True)
-
-    # Use local get_pg_rank and get_pg_size functions
-    dp_rank = get_pg_rank(dp_cp_group)
-    dp_size = get_pg_size(dp_cp_group)
-    dp_replica_id = get_pg_rank(dp_cp_group)
-
-    is_torch_fsdp2_param = (
-        hasattr(tensor, "is_torch_fsdp2_param") and HAVE_DTENSOR and isinstance(tensor, DTensor)
-    )
-    if is_torch_fsdp2_param:
-        # When using FSDP2, every DP shard is a main replica.
-        dp_replica_id = 0
-        tensor = get_full_tensor_if_necessary(tensor)
-        # Add FSDP sharding rank offsets.
-        new_offsets.append((prepend_axis_num, dp_rank, dp_size))
-
-    if replica_id is None:
-        replica_id = (0, get_pg_rank(tp_group), dp_replica_id)
-
-    sharded_tensor = ShardedTensor.from_rank_offsets(
-        key,
-        tensor,
-        *prepend_offsets,
-        *new_offsets,
-        replica_id=replica_id,
-        prepend_axis_num=prepend_axis_num,
-        **kwargs,
-    )
-    if is_torch_fsdp2_param:
-        # Marker used downstream for FSDP2-related logic, such as TP-DP
-        # sharding / loading for non-trivial parameters like SwiGLU.
-        sharded_tensor.is_torch_fsdp2_param = is_torch_fsdp2_param
-    return sharded_tensor
-
-
 def get_full_tensor_if_necessary(tensor):
     """
-    Captures an edge case where devices out-number elements in a DTensor,
-    for instance when generating a ShardedTensor. Replicate the DTensor
-    on all ranks to avoid empty DTensors on any rank.
+    Replicate a DTensor when there are more devices than elements to avoid empty shards.
     """
     need_full_tensor = False
     for i in range(tensor.device_mesh.ndim):
@@ -1530,8 +1260,8 @@ def to_local_if_dtensor(tensor: Union[torch.Tensor, "DTensor"]) -> torch.Tensor:
 
 
 def get_data_parallel_group_if_dtensor(
-    tensor: Union[torch.Tensor, "DTensor"], data_parallel_group: "ProcessGroup" = None
-) -> Optional["ProcessGroup"]:
+    tensor: Union[torch.Tensor, "DTensor"], data_parallel_group: torch.distributed.ProcessGroup = None
+) -> Optional[torch.distributed.ProcessGroup]:
     """Gets the data parallel group of the given tensor if it is a DTensor."""
     if HAVE_DTENSOR and isinstance(tensor, DTensor):
         current_group = tensor.device_mesh.get_group()

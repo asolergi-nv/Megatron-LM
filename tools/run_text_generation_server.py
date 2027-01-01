@@ -43,7 +43,8 @@ sys.path.append(
 from megatron.core import mpu
 from megatron.training import get_args, get_tokenizer
 from megatron.training.arguments import parse_and_validate_args
-from megatron.training.checkpointing import load_checkpoint
+from megatron.training.checkpointing import load_weights
+from megatron.training.global_vars import get_run_config
 from megatron.training.initialize import initialize_megatron
 
 
@@ -155,7 +156,7 @@ def main(model_type: str = "gpt"):
         # Text generation must not start from random weights (the entry point also passes the
         # flag through args_defaults).
         checkpoint.exit_on_missing_checkpoint = True
-        _ = load_checkpoint(model, None, None, strict=False)
+        load_weights(model, get_run_config().checkpoint.load)
 
     assert len(model) == 1, "Above condition should have caught this"
     model = model[0]

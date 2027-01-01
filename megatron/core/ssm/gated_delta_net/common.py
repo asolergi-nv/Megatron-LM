@@ -33,19 +33,14 @@ from megatron.core.ssm.mamba_context_parallel import (
     _redo_attention_load_balancing,
     _undo_attention_load_balancing,
 )
-from megatron.core.ssm.utils import _split_tensor_factory, _validate_dynamic_cp_head_geometry
+from megatron.core.ssm.utils import _validate_dynamic_cp_head_geometry
 from megatron.core.tensor_parallel import get_cuda_rng_tracker
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
-from megatron.core.transformer.utils import (
-    ensure_metadata_has_dp_cp_group,
-    make_sharded_tensors_for_checkpoint,
-    sharded_state_dict_default,
-)
-from megatron.core.utils import get_pg_size, nvtx_range_pop, nvtx_range_push
+from megatron.core.utils import nvtx_range_pop, nvtx_range_push
 
 try:
     from fla.modules.convolution import causal_conv1d
@@ -700,89 +695,6 @@ class _GDNBase(MegatronModule, TwoStageAttentionLayer):
             )
 
         return cu_seqlens
-
-    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None, tp_group=None):
-        """Provide a sharded state dictionary for distributed checkpointing."""
-        # Guard for cases metadata is not provided
-        metadata = ensure_metadata_has_dp_cp_group(metadata)
-
-        sharded_state_dict = {}
-        # Parameters
-        self._save_to_state_dict(sharded_state_dict, "", keep_vars=True)
-        sharded_state_dict = make_sharded_tensors_for_checkpoint(
-            sharded_state_dict,
-            prefix,
-            tensor_parallel_layers_axis_map={
-                "A_log": 0,
-                "dt_bias": 0,
-            },  # parameters sharded across TP
-            sharded_offsets=sharded_offsets,
-            tp_group=(tp_group if tp_group is not None else self.pg_collection.tp),
-            dp_cp_group=metadata['dp_cp_group'],
-        )
-        # Submodules
-        tp_group = tp_group if tp_group is not None else self.pg_collection.tp
-        for name, module in self.named_children():
-            if name == "conv1d":
-                # Add TP sharding for Conv1d
-                module_sd = module.state_dict(prefix="", keep_vars=True)
-                tp_sharding_map = {f"weight": 0}
-                if self.conv_bias:
-                    tp_sharding_map[f"bias"] = 0
-                module_sharded_sd = make_sharded_tensors_for_checkpoint(
-                    module_sd,
-                    f"{prefix}{name}.",
-                    tp_sharding_map,
-                    sharded_offsets,
-                    tp_group=tp_group,
-                    dp_cp_group=metadata['dp_cp_group'],
-                )
-            elif name == "core_attention":
-                # The TE backend adds a parameter-free TEGatedDeltaNetAttention wrapper around
-                # GatedDeltaNetAttention solely as a kernel adapter. Its TE runtime/extra state is
-                # not part of the learned GDN state and has no FLA counterpart, so omit it to
-                # keep checkpoints portable between the TransformerEngine and FLA backends.
-                continue
-            else:
-                module_sharded_sd = sharded_state_dict_default(
-                    module, f"{prefix}{name}.", sharded_offsets, metadata, tp_group=tp_group
-                )
-
-            sharded_state_dict.update(module_sharded_sd)
-
-        # At this point the TP sharding is correctly defined for each tensor, but some of the
-        # tensors must be additionally split into separate parts
-        in_proj_dim_local_tp = self.in_proj_dim // self.tp_size
-        assert sharded_state_dict[f"{prefix}in_proj.weight"].data.size(0) == in_proj_dim_local_tp, (
-            in_proj_dim_local_tp,
-            sharded_state_dict[f"{prefix}in_proj.weight"],
-        )
-
-        sharded_state_dict[f"{prefix}in_proj.weight"] = _split_tensor_factory(
-            sharded_state_dict[f"{prefix}in_proj.weight"],
-            list(self.in_proj_split_sections),
-            self.in_proj_split_names,
-            0,
-        )
-
-        conv_layer_name_list = ["conv1d.weight"]
-        assert (
-            sharded_state_dict[f"{prefix}conv1d.weight"].data.size(0) == self.conv_dim_local_tp
-        ), (self.conv_dim_local_tp, sharded_state_dict[f"{prefix}conv1d.weight"])
-        if self.conv_bias:
-            conv_layer_name_list.append("conv1d.bias")
-            assert (
-                sharded_state_dict[f"{prefix}conv1d.bias"].data.size(0) == self.conv_dim_local_tp
-            ), (self.conv_dim_local_tp, sharded_state_dict[f"{prefix}conv1d.bias"])
-        for conv_layer_name in conv_layer_name_list:
-            sharded_state_dict[f"{prefix}{conv_layer_name}"] = _split_tensor_factory(
-                sharded_state_dict[f"{prefix}{conv_layer_name}"],
-                [self.qk_dim_local_tp, self.qk_dim_local_tp, self.v_dim_local_tp],
-                ["query", "key", "value"],
-                0,
-            )
-
-        return sharded_state_dict
 
     def backward_dw(self):
         """Execute weight gradient computation for all linear layers."""

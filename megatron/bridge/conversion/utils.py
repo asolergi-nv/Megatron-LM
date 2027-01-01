@@ -636,7 +636,4 @@ def _reject_fsdp_v2_import(models: Iterable[torch.nn.Module]) -> None:
         ) or any(_megatron_fsdp_version(param) == 2 for param in model.parameters()):
             raise NotImplementedError(
                 "HF weight import into an already wrapped Megatron-FSDP v2 model is not supported. "
-                "Import with DDP, save torch_dist, then use MCore's checkpoint_inspector.py "
-                "convert-torch-dist-to-fsdp-dtensor; or import with Megatron-FSDP v1 and "
-                "save fsdp_dtensor."
             )

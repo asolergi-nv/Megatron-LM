@@ -46,11 +46,7 @@ from torch import Tensor
 from megatron.bridge.models.common.layers import TERowParallelLinearLayerNorm
 from megatron.bridge.models.gemma.modules import _is_local_attn_layer
 from megatron.core import parallel_state, tensor_parallel
-from megatron.core.extensions.transformer_engine import (
-    HAVE_TE,
-    TEDotProductAttention,
-    te_checkpoint,
-)
+from megatron.core.extensions.transformer_engine import TEDotProductAttention, te_checkpoint
 from megatron.core.fusions.fused_bias_dropout import get_bias_dropout_add
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.backends import LocalSpecProvider, get_backend
@@ -369,65 +365,6 @@ class Gemma4DenseSelfAttention(SelfAttention):
 
         self._stored_kv: Optional[Tuple[Tensor, Tensor]] = None
         self._kv_source_ref: Optional[weakref.ReferenceType["Gemma4DenseSelfAttention"]] = None
-
-    def sharded_state_dict(self, prefix: str = "", sharded_offsets: tuple = (), metadata=None):
-        """Separate sliding and global layers in the checkpoint."""
-        import dataclasses as _dataclasses
-
-        from megatron.core.dist_checkpointing.mapping import ShardedObject as _ShardedObject
-        from megatron.core.dist_checkpointing.mapping import ShardedTensor as _ShardedTensor
-
-        is_sliding = self.is_gemma4_sliding_layer
-        suffix = "_sliding" if is_sliding else "_global"
-        modified_prefix = prefix[:-1] + suffix + "." if prefix.endswith(".") else prefix + suffix
-
-        state_dict = super().sharded_state_dict(
-            prefix=modified_prefix, sharded_offsets=sharded_offsets, metadata=metadata
-        )
-
-        total_layers = self.config.num_layers
-        type_total = sum(
-            1
-            for layer_idx in range(1, total_layers + 1)
-            if _is_gemma4_sliding_layer(self.original_config, layer_idx) == is_sliding
-        )
-        type_rank = sum(
-            1
-            for layer_idx in range(1, self.layer_number)
-            if _is_gemma4_sliding_layer(self.original_config, layer_idx) == is_sliding
-        )
-
-        def _remap(obj):
-            if isinstance(obj, _ShardedTensor):
-                if obj.prepend_axis_num <= 0 or obj.global_shape[0] != total_layers:
-                    return obj
-                new_axis_fragmentations = (
-                    (type_total,) + obj.axis_fragmentations[1:]
-                    if obj.axis_fragmentations is not None
-                    else None
-                )
-                return _dataclasses.replace(
-                    obj,
-                    global_shape=(type_total,) + obj.global_shape[1:],
-                    global_offset=(type_rank,) + obj.global_offset[1:],
-                    axis_fragmentations=new_axis_fragmentations,
-                )
-            if isinstance(obj, _ShardedObject):
-                if not obj.global_shape or obj.global_shape[0] != total_layers:
-                    return obj
-                return _dataclasses.replace(
-                    obj,
-                    global_shape=(type_total,) + obj.global_shape[1:],
-                    global_offset=(type_rank,) + obj.global_offset[1:],
-                )
-            return obj
-
-        def _walk(obj):
-            if isinstance(obj, dict):
-                return {key: _walk(value) for key, value in obj.items()}
-            return _remap(obj)
-
-        return _walk(state_dict)
 
     def _v_norm(self, value: Tensor) -> Tensor:
         vf = value.float()
@@ -1860,85 +1797,6 @@ class Gemma4SelfAttention(SelfAttention):
 
         super().__init__(config=config, layer_number=layer_number, **kwargs)
         self._v_norm_eps = config.layernorm_epsilon
-
-    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-        """Override to separate sliding and global layers in the checkpoint."""
-        import dataclasses as _dataclasses
-
-        from megatron.core.dist_checkpointing.mapping import ShardedObject as _SO
-        from megatron.core.dist_checkpointing.mapping import ShardedTensor as _ST
-
-        is_global = not _is_local_attn_layer(
-            self.layer_number, self.config.interleaved_attn_pattern
-        )
-        suffix = "_global" if is_global else "_sliding"
-        if prefix.endswith("."):
-            storage_prefix = prefix[:-1] + suffix + "."
-        else:
-            storage_prefix = prefix + suffix
-
-        state_dict = super().sharded_state_dict(
-            prefix=prefix, sharded_offsets=sharded_offsets, metadata=metadata
-        )
-
-        def _storage_key(key: str) -> str:
-            if key.startswith(prefix):
-                return storage_prefix + key[len(prefix) :]
-            return key.replace(".self_attention.", f".self_attention{suffix}.", 1)
-
-        pattern = self.config.interleaved_attn_pattern
-        total_layers = self.config.num_layers
-        if is_global:
-            type_total = sum(
-                1 for i in range(1, total_layers + 1) if not _is_local_attn_layer(i, pattern)
-            )
-            type_rank = sum(
-                1 for i in range(1, self.layer_number) if not _is_local_attn_layer(i, pattern)
-            )
-        else:
-            type_total = sum(
-                1 for i in range(1, total_layers + 1) if _is_local_attn_layer(i, pattern)
-            )
-            type_rank = sum(
-                1 for i in range(1, self.layer_number) if _is_local_attn_layer(i, pattern)
-            )
-
-        def _remap(t):
-            if isinstance(t, _ST):
-                new_key = _storage_key(t.key)
-                if t.prepend_axis_num <= 0 or t.global_shape[0] != total_layers:
-                    return _dataclasses.replace(t, key=new_key)
-                new_global_shape = (type_total,) + t.global_shape[1:]
-                new_global_offset = (type_rank,) + t.global_offset[1:]
-                new_frags = (
-                    (type_total,) + t.axis_fragmentations[1:]
-                    if t.axis_fragmentations is not None
-                    else None
-                )
-                return _dataclasses.replace(
-                    t,
-                    key=new_key,
-                    global_shape=new_global_shape,
-                    global_offset=new_global_offset,
-                    axis_fragmentations=new_frags,
-                )
-            if isinstance(t, _SO):
-                new_key = _storage_key(t.key)
-                if not t.global_shape or t.global_shape[0] != total_layers:
-                    return _dataclasses.replace(t, key=new_key)
-                new_global_shape = (type_total,) + t.global_shape[1:]
-                new_global_offset = (type_rank,) + t.global_offset[1:]
-                return _dataclasses.replace(
-                    t, key=new_key, global_shape=new_global_shape, global_offset=new_global_offset
-                )
-            return t
-
-        def _fix(d):
-            if isinstance(d, dict):
-                return {k: _fix(v) for k, v in d.items()}
-            return _remap(d)
-
-        return _fix(state_dict)
 
     def _get_tied_query_key_value_tensors(
         self, hidden_states: Tensor, key_value_states: Tensor | None = None

@@ -288,7 +288,6 @@ def qwen35_text_35b_a3b_sft_long_context_16gpu_gb200_fp8mx_config(
         seq_length, hf_path=hf_path, hf_revision=hf_revision
     )
     cfg.mixed_precision = bf16_with_mxfp8_mixed()
-    cfg.checkpoint.load_main_params_from_ckpt = True
     transformer = cfg.model.transformer
     transformer.use_transformer_engine_op_fuser = True
     transformer.moe_mlp_glu_interleave_size = 32

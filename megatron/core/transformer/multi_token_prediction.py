@@ -21,8 +21,6 @@ from megatron.core.context_parallel.sequence_roll import (
     roll_contiguous,
     roll_contiguous_fields,
 )
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict
-from megatron.core.dist_checkpointing.utils import apply_prefix_mapping, replace_prefix_for_sharding
 from megatron.core.enums import Fp8Recipe
 from megatron.core.fusions.fused_mtp_acceptance_counts import fused_mtp_acceptance_counts
 from megatron.core.fusions.fused_row_copy import cat_last_dim
@@ -57,13 +55,7 @@ from megatron.core.transformer.transformer_block import TransformerBlockSubmodul
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import precision_aware_checkpoint
 from megatron.core.typed_torch import apply_module
-from megatron.core.utils import (
-    get_pg_rank,
-    get_pg_size,
-    is_te_min_version,
-    make_tp_sharded_tensor_for_checkpoint,
-    make_viewless_tensor,
-)
+from megatron.core.utils import get_pg_rank, get_pg_size, is_te_min_version, make_viewless_tensor
 
 if TYPE_CHECKING:
     from megatron.core.context_parallel import CPLayout
@@ -159,76 +151,6 @@ def _mix_hidden_state_history(
     return torch.where(
         use_newest.expand_as(selected_older), newest_hidden_state.unsqueeze(0), selected_older
     ).squeeze(0)
-
-
-def tie_word_embeddings_state_dict(
-    sharded_state_dict: ShardedStateDict,
-    word_emb_weight: Tensor,
-    word_emb_weight_key: str,
-    tp_group: torch.distributed.ProcessGroup,
-    dp_cp_group: torch.distributed.ProcessGroup,
-) -> None:
-    """tie the embedding of the mtp processing stage in a given sharded state dict.
-
-    Args:
-        sharded_state_dict (ShardedStateDict): state dict with the weight to tie.
-        word_emb_weight (Tensor): weight of the word embedding.
-        word_emb_weight_key (str): key of the word embedding in the sharded state dict.
-        tp_group (torch.distributed.ProcessGroup): The tensor parallel group
-        dp_cp_group (torch.distributed.ProcessGroup): The dp-cp comm group
-
-    Returns: None, acts in-place
-    """
-    mtp_word_emb_replica_id = (
-        1,  # copy of embedding in pre processing stage
-        0,
-        get_pg_rank(dp_cp_group),
-    )
-    assert word_emb_weight_key in sharded_state_dict
-    del sharded_state_dict[word_emb_weight_key]
-    sharded_state_dict[word_emb_weight_key] = make_tp_sharded_tensor_for_checkpoint(
-        tensor=word_emb_weight,
-        key=word_emb_weight_key,
-        replica_id=mtp_word_emb_replica_id,
-        allow_shape_mismatch=True,
-        tp_group=tp_group,
-        dp_cp_group=dp_cp_group,
-    )
-
-
-def tie_output_layer_state_dict(
-    sharded_state_dict: ShardedStateDict,
-    output_layer_weight: Tensor,
-    output_layer_weight_key: str,
-    tp_group: torch.distributed.ProcessGroup,
-    dp_cp_group: torch.distributed.ProcessGroup,
-) -> None:
-    """tie the output layer of the mtp processing stage in a given sharded state dict.
-
-    Args:
-        sharded_state_dict (ShardedStateDict): state dict with the weight to tie.
-        output_layer_weight (Tensor): weight of the output layer.
-        output_layer_weight_key (str): key of the output layer in the sharded state dict.
-        tp_group (torch.distributed.ProcessGroup): The tensor parallel group
-        dp_cp_group (torch.distributed.ProcessGroup): The dp-cp comm group
-
-    Returns: None, acts in-place
-    """
-    mtp_output_layer_replica_id = (
-        1,  # copy of output layer in post processing stage
-        0,
-        get_pg_rank(dp_cp_group),
-    )
-    assert output_layer_weight_key in sharded_state_dict
-    del sharded_state_dict[output_layer_weight_key]
-    sharded_state_dict[output_layer_weight_key] = make_tp_sharded_tensor_for_checkpoint(
-        tensor=output_layer_weight,
-        key=output_layer_weight_key,
-        replica_id=mtp_output_layer_replica_id,
-        allow_shape_mismatch=True,
-        tp_group=tp_group,
-        dp_cp_group=dp_cp_group,
-    )
 
 
 class _ExchangeCPRollBoundaries(torch.autograd.Function):
@@ -2237,35 +2159,6 @@ class MultiTokenPredictionLayer(MegatronModule):
             return self._checkpointed_forward(hidden_states, decoder_input, layer_inputs)
         return self._proj_and_transformer_layer(hidden_states, decoder_input, layer_inputs)
 
-    def sharded_state_dict(
-        self, prefix: str = '', sharded_offsets: tuple = (), metadata: Optional[dict] = None
-    ) -> ShardedStateDict:
-        """
-        Generate a sharded state dictionary for the multi token prediction layer.
-
-        Args:
-            prefix (str, optional): Prefix to be added to all keys in the state dict.
-            sharded_offsets (tuple, optional): Tuple of sharding offsets.
-            metadata (Optional[dict], optional): Additional metadata for sharding.
-
-        Returns:
-            ShardedStateDict: A dictionary containing the sharded state of the multi
-            token prediction layer.
-        """
-        sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
-
-        # Backward compatibility: GPT MTP checkpoints were saved with the submodule
-        # named 'transformer_layer'. Remap checkpoint keys so old checkpoints load
-        # correctly. Hybrid MTP models keep 'mtp_model_layer' as their native format
-        # since no older checkpoints exist for them.
-        if not self.is_hybrid_mtp:
-            apply_prefix_mapping(
-                sharded_state_dict, {f'{prefix}mtp_model_layer.': f'{prefix}transformer_layer.'}
-            )
-
-        return sharded_state_dict
-
-
 @dataclass
 class MultiTokenPredictionBlockSubmodules:
     """
@@ -2758,33 +2651,3 @@ class MultiTokenPredictionBlock(MegatronModule):
                 hidden_states_list.append(hidden_states)
 
         return torch.cat(hidden_states_list, dim=0)
-
-    def sharded_state_dict(
-        self, prefix: str = '', sharded_offsets: tuple = (), metadata: Optional[dict] = None
-    ) -> ShardedStateDict:
-        """
-        Generate a sharded state dictionary for the multi token prediction module.
-
-        Args:
-            prefix (str, optional): Prefix to be added to all keys in the state dict.
-            sharded_offsets (tuple, optional): Tuple of sharding offsets.
-            metadata (Optional[dict], optional): Additional metadata for sharding.
-
-        Returns:
-            ShardedStateDict: A dictionary containing the sharded state of the multi
-            token prediction module.
-        """
-        sharded_state_dict = {}
-        layer_prefix = f'{prefix}layers.'
-        for layer in self.layers:
-            offset = get_mtp_layer_offset(self.config, self.vp_stage, pp_rank=self.pp_rank)
-            sharded_prefix = f'{layer_prefix}{layer.layer_number - 1}.'
-
-            state_dict_prefix = f'{layer_prefix}{layer.layer_number - 1 - offset}.'
-            sharded_pp_offset = []
-            layer_sharded_state_dict = layer.sharded_state_dict(
-                state_dict_prefix, sharded_pp_offset, metadata
-            )
-            replace_prefix_for_sharding(layer_sharded_state_dict, state_dict_prefix, sharded_prefix)
-            sharded_state_dict.update(layer_sharded_state_dict)
-        return sharded_state_dict

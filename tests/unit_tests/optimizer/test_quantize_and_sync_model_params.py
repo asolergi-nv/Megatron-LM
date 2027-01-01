@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from megatron.core.optimizer.optimizer import ChainedOptimizer, MegatronOptimizer
+from megatron.core.optimizer.optimizer import ChainedOptimizer
 
 
 class _FakeModelChunk:
@@ -224,23 +224,3 @@ def test_a_chain_of_only_stubs_stages_nothing():
     chained.quantize_and_sync_model_params_from_main_params()
 
     assert log == []
-
-
-def test_base_optimizer_refresh_is_a_no_op():
-    """Optimizers with no main params inherit a no-op rather than failing."""
-
-    class _Bare(MegatronOptimizer):
-        def __init__(self):  # deliberately skips MegatronOptimizer.__init__
-            pass
-
-        def prepare_grads(self) -> bool: ...
-        def step_with_ready_grads(self) -> bool: ...
-        def zero_grad(self, set_to_none=True): ...
-        def get_loss_scale(self): ...
-        def reload_model_params(self, state_dict=None): ...
-        def state_dict(self): ...
-        def load_state_dict(self, state_dict): ...
-        def step(self): ...
-        def sharded_state_dict(self, model_sharded_state_dict, is_loading=False, metadata=None): ...
-
-    _Bare().quantize_and_sync_model_params_from_main_params()

@@ -31,7 +31,7 @@ class TrainState(Stateful):
     release: bool = False
     # Whether this run's primary checkpoint load applied finetune semantics (a fresh iteration
     # and schedule): --finetune, the pretrained-checkpoint fallback or --freeze-all-layers.
-    # Written by load_checkpoint(record_finetune=True); not checkpointed.
+    # Set by the trainer while selecting the restore path.
     effective_finetune: bool = False
 
     def state_dict(self) -> dict[str, torch.Tensor]:

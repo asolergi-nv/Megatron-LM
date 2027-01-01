@@ -2956,9 +2956,8 @@ def get_expert_tensor_model_pipeline_parallel_group(check_initialized=True, with
         check_initialized: If True (default), asserts the group has been created.
         with_egtp_remat: If True, return the EGTP-merged variant — the analog of dense
             ``get_model_parallel_group()`` (which merges across GTP peers). Use this when you
-            need a group whose rank uniquely identifies each (ETP, EP, PP, EGTP) position;
-            e.g. for the MoE distributed optimizer's ``data_parallel_group_idx``. Identical
-            to the vanilla group when EGTP_remat_size=1.
+            need a group whose rank uniquely identifies each (ETP, EP, PP, EGTP) position.
+            The two groups coincide when EGTP_remat_size=1.
     """
     if with_egtp_remat:
         if check_initialized:

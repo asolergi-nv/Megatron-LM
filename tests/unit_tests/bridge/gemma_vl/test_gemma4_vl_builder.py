@@ -137,7 +137,7 @@ def _write_and_load_run_config(model_config, path):
     run_config.to_yaml(checkpoint_module.get_checkpoint_run_config_filename(str(path)))
     # The loader expects a torch_dist checkpoint; this test only exercises its config path.
     with patch.object(
-        checkpoint_module.dist_checkpointing, "check_is_distributed_checkpoint", return_value=True
+        checkpoint_module, "find_checkpoint", side_effect=lambda path, step=None: path
     ):
         loaded, _ = checkpoint_module.load_model_config(path)
     return loaded

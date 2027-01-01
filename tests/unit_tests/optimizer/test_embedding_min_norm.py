@@ -672,7 +672,6 @@ def test_factory_shares_cuda_graph_errors_across_selectors(
             config,
             [model],
             pg_collection=pg,
-            use_gloo_process_groups=False,
             param_group_process_group=peers,
             param_norm_recipe=None if use_floor else lambda chunk: (),
         )
@@ -846,8 +845,6 @@ def test_direct_optimizer_applies_embedding_floor(ddp_embedding):
         model_chunks=[ddp_embedding],
         per_model_buffers={0: ddp_embedding.buffers},
         data_parallel_group=ddp_embedding.intra_dp_cp_group,
-        data_parallel_group_gloo=None,
-        data_parallel_group_idx=0,
         distributed_optimizer_instance_id=0,
     )
     weight.main_grad.zero_()

@@ -153,27 +153,6 @@ class TestHybridStackMHC:
         torch._dynamo.reset()
 
     @pytest.mark.parametrize("learned_output_contract", [False, True])
-    def test_constructor_and_sharded_state(self, learned_output_contract):
-        config = _get_config(num_layers=3, mhc_learned_output_contract=learned_output_contract)
-        stack = _get_stack(config, num_local_layers=3)
-
-        assert all(isinstance(layer, HyperConnectionHybridLayer) for layer in stack.layers)
-        assert all(
-            layer.config is layer_config and layer.inner_layer.config is layer_config
-            for layer, layer_config in zip(stack.layers, stack.layer_config_list, strict=True)
-        )
-        assert all(layer_config.enable_mhc_connections for layer_config in stack.layer_config_list)
-        if learned_output_contract:
-            assert stack.hc_head_fn.shape == (
-                config.mhc_num_residual_streams,
-                config.hidden_size * config.mhc_num_residual_streams,
-            )
-        state = stack.sharded_state_dict(prefix="decoder.", metadata={})
-        for name in ("hc_head_fn", "hc_head_base", "hc_head_scale"):
-            assert hasattr(stack, name) is learned_output_contract
-            assert (f"decoder.{name}" in state) is learned_output_contract
-
-    @pytest.mark.parametrize("learned_output_contract", [False, True])
     def test_output_contract(self, learned_output_contract):
         config = _get_config(num_layers=1, mhc_learned_output_contract=learned_output_contract)
         stack = _get_stack(config, num_local_layers=1).cuda()

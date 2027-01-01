@@ -45,7 +45,6 @@ from megatron.core.transformer.moe.router import TopKRouter
 from megatron.core.transformer.moe.token_dispatcher import MoEFlexTokenDispatcher
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_layer import TransformerLayer, TransformerLayerSubmodules
-from megatron.core.transformer.utils import sharded_state_dict_default
 
 
 class InputScaledRMSNorm(nn.Module):
@@ -190,26 +189,6 @@ class MuseSparkExperts(TEGroupedMLP):
             raise ValueError("Muse Spark Open experts require bias-free projections.")
         output = self.post_expert_norm(output)
         return (output * permuted_probs.reshape(-1, 1)).to(output.dtype), None
-
-    def sharded_state_dict(
-        self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict | None = None
-    ) -> dict:
-        """Save the shared norm with ordinary TP replication, independently of ETP."""
-        state = super().sharded_state_dict(prefix, sharded_offsets, metadata)
-        # TEGroupedMLP uses its expert TP group for children. This norm is shared
-        # across all experts, so its checkpoint replicas follow the attention TP
-        # and ordinary DP groups, just like its gradient synchronization.
-        state.update(
-            sharded_state_dict_default(
-                self.post_expert_norm,
-                f"{prefix}post_expert_norm.",
-                sharded_offsets,
-                metadata,
-                tp_group=self.attention_tp_group,
-            )
-        )
-        return state
-
 
 class MuseSparkMoE(MoELayer):
     """Reuse latent projections and dispatch with a pre-expert RMSNorm."""

@@ -176,8 +176,6 @@ class SafeDCPUnpickler(SafeUnpickler):
             ("numpy.core.multiarray", "scalar"),
             ("numpy._core.multiarray", "scalar"),
             # Empty placeholder classes used to read old MCore checkpoints' metadata.
-            ("megatron.core.dist_checkpointing.strategies.torch", "MCoreSavePlan"),
-            ("megatron.core.dist_checkpointing.strategies.torch", "MCoreMetadata"),
         }
     )
 

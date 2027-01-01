@@ -19,7 +19,6 @@ except ImportError:
     HAVE_EINOPS = False
 
 from megatron.core import tensor_parallel
-from megatron.core.dist_checkpointing.mapping import ShardedObject
 from megatron.core.extensions.te_quantization import te_supports_save_original_input
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.fusions.fused_row_copy import contiguous_rows
@@ -56,12 +55,7 @@ from megatron.core.transformer.module import estimate_layer_flops
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module, name_kwarg_if_accepted
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.typed_torch import apply_module, not_none
-from megatron.core.utils import (
-    deprecate_inference_params,
-    get_pg_size,
-    log_single_rank,
-    make_tp_sharded_tensor_for_checkpoint,
-)
+from megatron.core.utils import deprecate_inference_params, get_pg_size, log_single_rank
 
 try:
     from megatron.core.fusions.fused_mla_yarn_rope_apply import (
@@ -2083,88 +2077,6 @@ class FusedMLASelfAttention(MLASelfAttention):
     def set_for_recompute_input_layernorm(self):
         """Set the attention layer for recompute input_layernorm. Only needed for fp8/fp4."""
         set_save_original_input(self.linear_qkv_down_proj)
-
-    def sharded_state_dict(self, prefix: str = "", sharded_offsets: tuple = (), metadata=None):
-        """Return a sharded state dict compatible with pre-fusion checkpoints."""
-        sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
-
-        def _clone_sharded_object_with_key(obj: ShardedObject, new_key: str) -> ShardedObject:
-            return ShardedObject(
-                key=new_key,
-                data=obj.data,
-                global_shape=obj.global_shape,
-                global_offset=obj.global_offset,
-                replica_id=obj.replica_id,
-            )
-
-        fused_prefix = f"{prefix}linear_qkv_down_proj."
-
-        fused_extra_keys = [
-            k
-            for k in sharded_state_dict.keys()
-            if k.startswith(fused_prefix) and "_extra_state" in k
-        ]
-        for fused_extra_key in fused_extra_keys:
-            suffix = fused_extra_key[len(fused_prefix) :]
-            q_extra_key = f"{prefix}linear_q_down_proj.{suffix}"
-            kv_extra_key = f"{prefix}linear_kv_down_proj.{suffix}"
-            fused_obj = sharded_state_dict.get(fused_extra_key)
-            if isinstance(fused_obj, ShardedObject):
-                sharded_state_dict[q_extra_key] = _clone_sharded_object_with_key(
-                    fused_obj, q_extra_key
-                )
-                sharded_state_dict[kv_extra_key] = _clone_sharded_object_with_key(
-                    fused_obj, kv_extra_key
-                )
-            elif fused_obj is not None:
-                sharded_state_dict[q_extra_key] = fused_obj
-                sharded_state_dict[kv_extra_key] = fused_obj
-
-        for key in list(sharded_state_dict.keys()):
-            suffix = key[len(fused_prefix) :] if key.startswith(fused_prefix) else ""
-            if key.startswith(fused_prefix) and not suffix.startswith("layer_norm_"):
-                del sharded_state_dict[key]
-
-        fused_weight = self.linear_qkv_down_proj.weight
-        total_out = (
-            self.config.q_lora_rank + self.config.kv_lora_rank + self.config.qk_pos_emb_head_dim
-        )
-        tp_size = get_pg_size(self.tp_group)
-
-        if fused_weight.size(0) == total_out:
-            q_split = self.config.q_lora_rank
-            kv_split = self.config.kv_lora_rank + self.config.qk_pos_emb_head_dim
-        else:
-            assert (
-                self.config.q_lora_rank % tp_size == 0
-            ), "q_lora_rank must be divisible by tensor-parallel size"
-            assert (
-                self.config.kv_lora_rank + self.config.qk_pos_emb_head_dim
-            ) % tp_size == 0, (
-                "kv_lora_rank + qk_pos_emb_head_dim must be divisible by tensor-parallel size"
-            )
-            q_split = self.config.q_lora_rank // tp_size
-            kv_split = (self.config.kv_lora_rank + self.config.qk_pos_emb_head_dim) // tp_size
-
-        if q_split + kv_split != fused_weight.size(0):
-            raise ValueError(
-                "Unexpected fused qkv-down weight shape: "
-                f"got {tuple(fused_weight.size())}, expected dim0 {q_split + kv_split}"
-            )
-
-        q_weight, kv_weight = torch.split(fused_weight, [q_split, kv_split], dim=0)
-
-        q_key = f"{prefix}linear_q_down_proj.weight"
-        kv_key = f"{prefix}linear_kv_down_proj.weight"
-
-        sharded_state_dict[q_key] = make_tp_sharded_tensor_for_checkpoint(
-            tensor=q_weight, key=q_key, tp_axis=0, prepend_offsets=sharded_offsets
-        )
-        sharded_state_dict[kv_key] = make_tp_sharded_tensor_for_checkpoint(
-            tensor=kv_weight, key=kv_key, tp_axis=0, prepend_offsets=sharded_offsets
-        )
-
-        return sharded_state_dict
 
     def _synthetic_state_dict_key_suffixes(self):
         """Return source checkpoint keys used to locate this module in a state dict."""

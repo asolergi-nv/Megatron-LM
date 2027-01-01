@@ -3,17 +3,16 @@
 """Checkpoint settings are owned by CheckpointConfig; the CLI and the containers agree on them."""
 
 from argparse import Namespace
-from dataclasses import asdict, fields, replace
+from dataclasses import asdict
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 
-from megatron.training import async_utils, global_vars, training
+from megatron.training import global_vars, training
 from megatron.training.argument_utils import (
     checkpoint_config_from_args,
     inference_cfg_container_from_args,
-    project_checkpoint_policy,
 )
 from megatron.training.arguments import parse_args, validate_args
 from megatron.training.config import (
@@ -30,7 +29,7 @@ MODEL_ARGV = (
 
 CLI_CASE = (
     "--save /ckpt/out --save-interval 10 --load /ckpt/in "
-    "--ckpt-format dcp --no-save-optim --no-load-rng --use-distributed-optimizer"
+    "--no-save-optim --no-load-rng --use-distributed-optimizer"
 ).split()
 
 
@@ -62,32 +61,10 @@ def test_cli_and_native_settings_match_without_aliasing():
         load_rng=False,
     )
     assert asdict(config) == asdict(native)
-    assert config.use_dist_ckpt is True
     # The section is a snapshot: later edits to args must not leak into it.
     args.save = "/elsewhere"
     args.no_save_optim = False
     assert config.save == "/ckpt/out" and config.save_optim is False
-
-
-@pytest.mark.parametrize("argv", [(), tuple(CLI_CASE)])
-def test_projection_is_the_inverse_of_the_factory(argv):
-    args = _validated(*argv)
-    before = dict(vars(args))
-    config = checkpoint_config_from_args(args)
-    # A validated namespace projects its own section onto itself.
-    assert vars(project_checkpoint_policy(args, config)) == before
-    other = replace(
-        config,
-        save="/other",
-        save_optim=False,
-        load_rng=False,
-    )
-    projected = project_checkpoint_policy(args, other)
-    assert checkpoint_config_from_args(projected) == other
-    assert projected.no_save_optim is True and projected.no_load_rng is True
-    assert projected.ckpt_format == "dcp" and projected.use_dist_ckpt
-    # The live namespace is never written.
-    assert dict(vars(args)) == before
 
 
 def test_a_sparse_namespace_keeps_the_field_defaults():
@@ -97,38 +74,6 @@ def test_a_sparse_namespace_keeps_the_field_defaults():
         Namespace(save_optim=True, no_save_optim=True)
     )
     assert aliased.save_optim is False
-
-
-@pytest.mark.parametrize(
-    "name, alias",
-    [
-        ("save_optim", "no_save_optim"),
-        ("save_rng", "no_save_rng"),
-        ("load_optim", "no_load_optim"),
-        ("load_rng", "no_load_rng"),
-    ],
-)
-@pytest.mark.parametrize("spelling", ["canonical", "alias", "both", "none"])
-@pytest.mark.parametrize("value", [True, False])
-def test_projection_round_trips_every_spelling_of_the_aliased_fields(name, alias, spelling, value):
-    """The persisted arguments reconstruct the effective policy whatever spelling the namespace
-    uses for an aliased field (a namespace built in Python carries the canonical name, a parsed
-    one the CLI alias, a sparse one neither), and the live namespace is never written."""
-    negative = alias.startswith("no_")
-    attrs = {}
-    if spelling in ("canonical", "both"):
-        attrs[name] = not value  # The namespace starts against the policy.
-    if spelling in ("alias", "both"):
-        attrs[alias] = value if negative else not value
-    args = Namespace(**attrs)
-    before = dict(vars(args))
-    effective = replace(checkpoint_config_from_args(args), **{name: value})
-    projected = project_checkpoint_policy(args, effective)
-    assert getattr(checkpoint_config_from_args(projected), name) is value
-    assert checkpoint_config_from_args(projected) == effective
-    assert dict(vars(args)) == before
-    if spelling == "canonical":
-        assert not hasattr(projected, alias)  # No second spelling is introduced.
 
 
 @pytest.mark.parametrize(
@@ -178,43 +123,6 @@ def test_inference_defaults_apply_before_the_checkpoint_checks():
     cfg.validate()
     assert not cfg.checkpoint.load_optim and not cfg.checkpoint.load_rng
 
-
-@pytest.mark.parametrize("supported", [False, True])
-def test_an_async_save_needs_the_worker_before_the_format_capability(monkeypatch, supported):
-    from megatron.training import utils
-
-    monkeypatch.setattr(utils, "has_nvrx_checkpointing_async_support", lambda: supported)
-    # The worker requirement is reported first, whatever the capability; with the worker, the
-    # torch_dcp / fsdp_dtensor formats need the NVRx capability.
-    with pytest.raises(AssertionError, match="requires --use-persistent-ckpt-worker"):
-        CheckpointConfig(async_save=True, ckpt_format="torch_dcp").validate()
-    config = CheckpointConfig(
-        async_save=True, ckpt_format="torch_dcp", use_persistent_ckpt_worker=True
-    )
-    if supported:
-        config.validate()
-    else:
-        with pytest.raises(AssertionError, match="nvidia-resiliency-ext"):
-            config.validate()
-
-
-def test_construction_runs_no_checks():
-    """A section constructs with any values; the checks run in validate()."""
-    config = CheckpointConfig(save="/ckpt", save_interval=-1)
-    with pytest.raises(AssertionError):
-        config.validate()
-    config = CheckpointConfig(verify_integrity=True, ckpt_format="torch", async_strategy="other")
-    with pytest.raises(AssertionError, match="async_strategy"):
-        config.validate()
-
-
-@pytest.mark.parametrize("format_name", ["torch", "torch_dist", "fsdp_dtensor", "torch_dcp"])
-def test_training_rejects_retired_formats(run_config, format_name):
-    run_config.checkpoint = CheckpointConfig(load="/ckpt", ckpt_format=format_name)
-    with pytest.raises(ValueError, match="native DCP"):
-        run_config._validate_checkpoint()
-
-
 def test_training_requires_distributed_adam(run_config):
     run_config.checkpoint.save = "/ckpt"
     run_config.optimizer.use_distributed_optimizer = False
@@ -222,14 +130,7 @@ def test_training_requires_distributed_adam(run_config):
         run_config._validate_checkpoint()
     run_config.optimizer.use_distributed_optimizer = True
     run_config.optimizer.optimizer = "adam"
-    run_config.dist.use_gloo_process_groups = False
     run_config._validate_checkpoint()
-
-
-def test_inference_container_does_not_require_training_wrappers():
-    # Inference has no DDP wrapper; its checkpoint format selects the load backend.
-    for ckpt_format in ("torch", "torch_dist", "torch_dcp", "fsdp_dtensor"):
-        _inference_container(ckpt_format=ckpt_format).validate()
 
 
 @pytest.fixture
@@ -241,33 +142,10 @@ def warnings_log(monkeypatch):
     return log
 
 
-def _conversion():
-    return dict(ckpt_format="torch_dist", ckpt_convert_format="torch", ckpt_convert_save="/converted", load="/ckpt")
-
-
-def test_inference_conversion_still_checks_for_input():
-    cfg = _inference_container(**_conversion())
-    cfg.validate()
-    assert not cfg.checkpoint.exit_on_missing_checkpoint
-    cfg.finalize()
-    assert cfg.checkpoint.exit_on_missing_checkpoint
-
-
 @pytest.mark.parametrize("skip", ["skip_train", "rl_skip_optimizer"])
 def test_the_invalid_combinations_are_errors_not_flips(monkeypatch, run_config, warnings_log, skip):
-    """What validate_args used to warn about and rewrite is rejected by validate() (as
-    Megatron-Bridge does): an asynchronous distributed save without the persistent worker, a
-    replication jump without replication. The legacy conditions still bound the rules."""
-    with pytest.raises(AssertionError, match="requires --use-persistent-ckpt-worker"):
-        _inference_container(async_save=True, ckpt_format="torch_dist").validate()
     with pytest.raises(AssertionError, match="without --replication"):
         _inference_container(replication_jump=3).validate()
-    # The worker rule applies to distributed formats only: a legacy torch async save is rejected
-    # later, by save_checkpoint, as before.
-    legacy_torch = _inference_container(async_save=True, ckpt_format="torch")
-    legacy_torch.validate()
-    legacy_torch.finalize()
-    assert legacy_torch.checkpoint.async_save is True
     # A zero jump is not "a jump".
     zero_jump = _inference_container(replication_jump=0)
     zero_jump.validate()
@@ -284,98 +162,6 @@ def test_the_invalid_combinations_are_errors_not_flips(monkeypatch, run_config, 
     run_config.finalize()
     assert run_config.checkpoint.load_optim is False
     assert warnings_log == ['enabling --no-load-optim: the run builds no optimizer.']
-
-
-def test_set_global_variables_finalizes_an_inference_container(monkeypatch):
-    args = _validated()
-    cfg = inference_cfg_container_from_args(args, build_model_config=False)
-    for name, value in _conversion().items():
-        setattr(cfg.checkpoint, name, value)
-    assert cfg.checkpoint.exit_on_missing_checkpoint is False
-    for name in ("_GLOBAL_ARGS", "_GLOBAL_RUN_CONFIG"):
-        monkeypatch.setattr(global_vars, name, None)
-    services = Mock()
-    monkeypatch.setattr(global_vars, "initialize_runtime_services", services)
-    monkeypatch.setattr(global_vars, "_set_train_state", Mock())
-    with patch("megatron.training.utils.warn_rank_0"):
-        global_vars.set_global_variables(args, cfg)
-    assert cfg._finalized
-    assert cfg.checkpoint.exit_on_missing_checkpoint is True
-    services.assert_called_once_with(args, build_tokenizer=True, training=False)
-
-
-# ---- consumers read the owner, with the namespace stripped and with the namespace disagreeing ----
-
-CHECKPOINT_NAMES = tuple(f.name for f in fields(CheckpointConfig)) + (
-    "no_save_optim",
-    "no_save_rng",
-    "no_load_optim",
-    "no_load_rng",
-    "ckpt_fully_parallel_save",
-    "ckpt_fully_parallel_load",
-    "use_dist_ckpt",
-)
-
-
-def _args_without_checkpoint(args):
-    """The parsed namespace with every checkpoint-owned name removed."""
-    for name in CHECKPOINT_NAMES:
-        if hasattr(args, name):
-            delattr(args, name)
-    return args
-
-
-def _args_contradicting(args, checkpoint):
-    """The parsed namespace with every checkpoint-owned name set against the section."""
-    for item in fields(CheckpointConfig):
-        value = getattr(checkpoint, item.name)
-        if isinstance(value, bool):
-            setattr(args, item.name, not value)
-        elif isinstance(value, str) or value is None:
-            setattr(args, item.name, "/contradiction")
-        elif isinstance(value, int):
-            setattr(args, item.name, value + 7)
-    for name in ("save_optim", "save_rng", "load_optim", "load_rng"):
-        setattr(args, f"no_{name}", getattr(checkpoint, name))
-    args.ckpt_fully_parallel_save = not checkpoint.fully_parallel_save
-    args.ckpt_fully_parallel_load = not checkpoint.fully_parallel_load
-    args.use_dist_ckpt = not checkpoint.use_dist_ckpt
-    return args
-
-
-@pytest.mark.parametrize("namespace", ["stripped", "contradicting"])
-@pytest.mark.parametrize("async_save", [False, True])
-def test_async_finalization_follows_the_section(monkeypatch, run_config, namespace, async_save):
-    run_config.checkpoint.async_save = async_save
-    args = _validated()
-    args = (
-        _args_without_checkpoint(args)
-        if namespace == "stripped"
-        else _args_contradicting(args, run_config.checkpoint)
-    )
-    monkeypatch.setattr(async_utils, "get_args", lambda: args, raising=False)
-    queue = Mock()
-    monkeypatch.setattr(async_utils, "_async_calls_queue", queue)
-    monkeypatch.setattr(async_utils, "_tag_current_span_call_idx", Mock())
-    monkeypatch.setattr(async_utils, "is_empty_async_queue", lambda: True)
-    async_utils.maybe_finalize_async_save(blocking=False)
-    assert queue.maybe_finalize_async_calls.called is async_save
-
-
-@pytest.mark.parametrize("persistent", [False, True])
-def test_lazy_async_queue_follows_the_section(monkeypatch, run_config, persistent):
-    """The lazy queue used to read use_persistent_ckpt_worker through a getattr with a False
-    default, which a stripped namespace alone would not catch; the namespace disagrees instead."""
-    core = pytest.importorskip("nvidia_resiliency_ext.checkpointing.async_ckpt.core")
-    run_config.checkpoint.use_persistent_ckpt_worker = persistent
-    args = _validated()
-    args.use_persistent_ckpt_worker = not persistent
-    monkeypatch.setattr(async_utils, "get_args", lambda: args, raising=False)
-    monkeypatch.setattr(async_utils, "_async_calls_queue", None)
-    queue_cls = Mock()
-    monkeypatch.setattr(core, "AsyncCallsQueue", queue_cls)
-    async_utils._get_async_calls_queue()
-    queue_cls.assert_called_once_with(persistent=persistent)
 
 
 @pytest.mark.parametrize("section_saves", [False, True])
@@ -411,7 +197,7 @@ def test_fault_tolerance_sees_the_finalized_checkpoint_policy(monkeypatch, run_c
     def setup(config, *, checkpoint_dir, async_save):
         assert config is run_config.fault_tolerance
         assert checkpoint_dir == run_config.checkpoint.save
-        assert async_save == run_config.checkpoint.async_save
+        assert async_save is False
         seen.append(global_vars.get_run_config().checkpoint.exit_on_missing_checkpoint)
         raise StopAtFaultTolerance  # Before initialize_megatron.
 
@@ -464,7 +250,7 @@ def test_a_script_keeps_msc_through_fault_tolerance_setup(monkeypatch, msc_insta
     ft_integration.setup(
         run_config.fault_tolerance,
         checkpoint_dir=run_config.checkpoint.save,
-        async_save=run_config.checkpoint.async_save,
+        async_save=False,
     )
     assert msc_installed.is_enabled() is True
     with patch("megatron.training.utils.common_utils.warn_rank_0") as warn:

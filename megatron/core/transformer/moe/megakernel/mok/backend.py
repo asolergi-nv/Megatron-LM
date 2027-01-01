@@ -446,11 +446,6 @@ class MoKMegakernel(MegakernelBackend):
     # save-resume when the backend, weight layout, and model/parallel configuration
     # are unchanged. Baseline<->MOK, single<->non-single, interleaved-layout, and
     # legacy-checkpoint conversion are deliberately outside this integration.
-    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-        """Emit no aliases; native expert modules own all checkpoint shards."""
-        del prefix, sharded_offsets, metadata
-        return {}
-
     def _save_to_state_dict(self, destination, prefix, keep_vars):
         """Emit no aliases in regular state dicts either."""
         del destination, prefix, keep_vars

@@ -48,11 +48,7 @@ from megatron.core._rank_utils import safe_get_rank, safe_get_world_size
 from megatron.core.checkpointing import Checkpointer, find_checkpoint
 from megatron.core.datasets.data_schedule import wrap_data_iterator
 from megatron.core.distributed import DistributedDataParallel as DDP
-from megatron.core.distributed import (
-    DistributedDataParallelConfig,
-    TorchFullyShardedDataParallelConfig,
-    finalize_model_grads,
-)
+from megatron.core.distributed import TorchFullyShardedDataParallelConfig, finalize_model_grads
 from megatron.core.distributed.fsdp.mcore_fsdp_adapter import (
     FullyShardedDataParallel,
     FullyShardedDataParallelV1,
@@ -83,8 +79,6 @@ from megatron.core.num_microbatches_calculator import (
     update_num_microbatches,
 )
 from megatron.core.optimizer import (
-    OptimizerConfig,
-    ParamKey,
     get_megatron_optimizer,
     get_mup_config_overrides,
     get_standard_config_overrides,
@@ -143,18 +137,11 @@ from megatron.core.utils import (
     get_pg_size,
     unwrap_model,
 )
-from megatron.training.callbacks import (
-    Callback,
-    CallbackContext,
-    CallbackManager,
-    normalize_callbacks,
-)
+from megatron.training.callbacks import Callback, CallbackManager, normalize_callbacks
 from megatron.training.checkpointing import (
     get_loaded_iteration,
-    load_checkpoint,
     maybe_load_dataloader_state,
     maybe_save_dataloader_state,
-    save_checkpoint,
     save_grads,
     save_tokenizer_assets,
     set_loaded_iteration,
@@ -173,7 +160,9 @@ from megatron.training.kernel_warmup import warmup_training_kernels
 # Retain the training.py import path used by existing multimodal callers.
 from megatron.training.logging.packed_sequence_stats import (
     consume_packed_sequence_stats_in_iteration,
-    update_packed_sequence_stats,
+)
+from megatron.training.logging.packed_sequence_stats import (
+    update_packed_sequence_stats as update_packed_sequence_stats,
 )
 from megatron.training.models import ModelConfig, T5ModelConfig
 from megatron.training.models.base import ModelInitializer
@@ -1701,10 +1690,6 @@ def pretrain(
             from nvidia_resiliency_ext.checkpointing.local.ckpt_managers.local_manager import (
                 LocalCheckpointManager,
             )
-            from nvidia_resiliency_ext.checkpointing.local.replication.group_utils import (
-                GroupWrapper,
-                parse_group_sequence,
-            )
             from nvidia_resiliency_ext.checkpointing.local.replication.strategies import (
                 CliqueReplicationStrategy,
             )
@@ -2743,10 +2728,7 @@ def setup_model_and_optimizer(
             optim_cfg,
             model,
             config_overrides=optim_cfg_overrides,
-            use_gloo_process_groups=cfg.dist.use_gloo_process_groups,
-            # With Gloo process groups, the optimizer takes them from this collection as well.
             pg_collection=pg_collection,
-            dump_param_to_param_group_map=cfg.logger.dump_param_to_param_group_map,
         )
         opt_param_scheduler = get_optimizer_param_scheduler(optimizer)
 
@@ -2761,8 +2743,6 @@ def setup_model_and_optimizer(
     if getattr(args, "moe_use_upcycling", False):
         raise ValueError("Native DCP does not yet support MoE upcycling")
     if policy.save or policy.load or policy.pretrained_checkpoint:
-        if policy.ckpt_format != "dcp":
-            raise ValueError("Persistent training checkpoints require --ckpt-format dcp")
         checkpointer = Checkpointer(
             model=model,
             optimizer=optimizer,
@@ -2797,10 +2777,11 @@ def setup_model_and_optimizer(
             if path and path.name.startswith("iter_") and path.name[5:].isdigit():
                 latest = int(path.name[5:])
             if local_step > latest and (path is None or latest >= 0):
-                train_state.iteration, train_state.num_floating_point_operations_so_far = load_checkpoint(
-                    model, optimizer, opt_param_scheduler, checkpointing_context=checkpointing_context,
-                    ckpt_format="torch_dist", pretrained_checkpoint=None, record_finetune=True,
+                checkpointer.load_local(
+                    checkpointing_context["local_checkpoint_manager"]
                 )
+                set_loaded_iteration(train_state.iteration)
+                ft_integration.on_checkpoint_loaded(is_local_chkpt=True)
             elif path is None:
                 if policy.exit_on_missing_checkpoint or policy.ckpt_step is not None or finetune:
                     raise FileNotFoundError(f"No completed DCP checkpoint in {policy.load or policy.pretrained_checkpoint}")
@@ -4274,18 +4255,17 @@ def save_checkpoint_and_time(
         # Save checkpoint.
         with _otel_managed_span('checkpoint', 'megatron.checkpoint.save', is_goodput_span=True, **{'megatron.iteration': iteration}):
             with ft_integration.checkpoint_save_section():
+                state = get_train_state()
+                state.iteration = iteration
+                state.num_floating_point_operations_so_far = num_floating_point_operations_so_far
                 if non_persistent_ckpt:
-                    save_checkpoint(
-                        iteration, model, optimizer, opt_param_scheduler,
-                        num_floating_point_operations_so_far, checkpointing_context,
-                        non_persistent_ckpt=True, train_data_iterator=train_data_iterator,
-                        ckpt_format="torch_dist", on_saved=on_saved,
+                    checkpointing_context["checkpointer"].save_local(
+                        checkpointing_context["local_checkpoint_manager"]
                     )
+                    if on_saved is not None:
+                        on_saved()
                 else:
                     productive_metrics = one_logger_utils.on_save_checkpoint_start(False)
-                    state = get_train_state()
-                    state.iteration = iteration
-                    state.num_floating_point_operations_so_far = num_floating_point_operations_so_far
                     path = os.path.join(cfg.checkpoint.save, f"iter_{iteration:07d}")
                     maybe_save_dataloader_state(
                         train_data_iterator, iteration,

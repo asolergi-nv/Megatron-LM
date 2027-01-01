@@ -1,9 +1,9 @@
-import re
 from argparse import ArgumentParser
 from pathlib import Path
 from typing import Dict, Iterable, Optional, Tuple, Union
 
 import torch
+from torch.distributed.checkpoint import DefaultLoadPlanner
 from torch.distributed.checkpoint.filesystem import FileSystemReader
 from torch.distributed.checkpoint.state_dict_loader import load
 
@@ -101,13 +101,6 @@ def check_gradient(
     return rel, bnd, (rel <= bnd)
 
 
-def _filter_optimizer_tensors(plain_tensors: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
-    """Return only optimizer-related tensors from a flat checkpoint tensor dict."""
-    return {
-        k: v for k, v in plain_tensors.items() if k.startswith("optimizer.") and ".exp_avg." in k
-    }
-
-
 def assert_grads_close(left: torch.Tensor, right: torch.Tensor):
     # Implement theorem 5.3 of https://www.arxiv.org/pdf/2506.09280
 
@@ -141,21 +134,9 @@ def assert_grads_close(left: torch.Tensor, right: torch.Tensor):
         raise AssertionError(msg)
 
 
-def unshard_row_parallel_state(saved_state, out_features, in_features, tp):
-    # saved_state: [..., tp, out_features * (in_features // tp)]
-    prefix = saved_state.shape[:-2]
-    per = in_features // tp
-    x = saved_state.view(*prefix, tp, out_features, per)  # [..., tp, O, I_shard]
-    x = x.permute(*range(len(prefix)), -2, -3, -1)  # [..., O, tp, I_shard]
-    x = x.reshape(*prefix, out_features, in_features)  # [..., O, I]
-    return x
-
-
 def _assert_optimizer_tensors_equal(
     left: Dict[str, torch.Tensor],
     right: Dict[str, torch.Tensor],
-    left_empty: Dict[str, torch.Tensor],
-    right_empty: Dict[str, torch.Tensor],
     eps=1e-4,
 ):
     left_keys = set(left.keys())
@@ -170,63 +151,6 @@ def _assert_optimizer_tensors_equal(
     assertions = []
     for key in sorted(left_keys):
         lt, rt = left[key], right[key]
-        rt_colpar, rt_rowpar = None, None
-        if lt.shape != rt.shape:
-            # "Tensor shape mismatch for {key}: {lt.shape} vs {rt.shape}, trying simple reshape
-            original_key = key.replace("optimizer.state.exp_avg.", "")
-            # Unsharded shape
-            # {'decoder.layers.self_attention.linear_proj.weight': torch.Size([32, 3072, 4096]), 'optimizer.state.exp_avg.decoder.layers.self_attention.linear_proj.weight': torch.Size([32, 1, 1, 12582912]), 'optimizer.state.exp_avg_sq.decoder.layers.self_attention.linear_proj.weight': torch.Size([32, 1, 1, 12582912]), 'optimizer.state.fp32_param.decoder.layers.self_attention.linear_proj.weight': torch.Size([32, 1, 1, 12582912])}
-            # Sharded shape
-            # {'decoder.layers.self_attention.linear_proj.weight': torch.Size([32, 3072, 4096]), 'optimizer.state.exp_avg.decoder.layers.self_attention.linear_proj.weight': torch.Size([32, 1, 2, 6291456]), 'optimizer.state.exp_avg_sq.decoder.layers.self_attention.linear_proj.weight': torch.Size([32, 1, 2, 6291456]), 'optimizer.state.fp32_param.decoder.layers.self_attention.linear_proj.weight': torch.Size([32, 1, 2, 6291456])}
-            left_shape = left_empty[original_key].shape
-            right_shape = right_empty[original_key].shape
-            skip_tp_check = False
-
-            if left_shape != right_shape:
-                if "embedding.word_embeddings.weight" in key or ".output_layer.weight" in key:
-                    # First handle different padding on the input/output dimensions.
-                    lt = lt.reshape(left_shape)
-                    rt = rt.reshape(right_shape)
-                    min_dim = min(left_shape[0], right_shape[0])
-                    lt = lt[:min_dim, ...]
-                    rt = rt[:min_dim, ...]
-                    left_shape = lt.shape
-                    right_shape = rt.shape
-                    skip_tp_check = True
-                else:
-                    raise AssertionError(
-                        f"Tensor shape mismatch for {key}: {left_shape} vs {right_shape}"
-                    )
-            # problem: we do not know the TP axis for this tensor. We can guess though.
-            if len(left_shape) == 3 and not skip_tp_check:
-                # TP axis is 1
-                lt = lt.reshape(left_shape[0], 1, left_shape[1], left_shape[2])
-            elif len(left_shape) == 2 and not skip_tp_check:
-                # TP axis is 2
-                lt = lt.reshape(left_shape[0], 1, left_shape[1])
-
-            if (
-                key.endswith("mlp.linear_fc2.weight")
-                or key.endswith("self_attention.linear_proj.weight")
-            ) and not skip_tp_check:
-                # Handle row parallel linear layers.
-                # TODO come up with a better way to determine row parallel linear layers.
-                rt = unshard_row_parallel_state(
-                    rt, out_features=left_shape[1], in_features=left_shape[2], tp=rt.shape[2]
-                )
-            else:
-                try:
-                    rt = rt.reshape(lt.shape)
-                except Exception as e:
-                    msg = f"Tensor shape mismatch for {key}: {lt.shape} vs {rt.shape}, simple reshape failed: {e}"
-                    if "embedding.word_embeddings.weight" in key or ".output_layer.weight" in key:
-                        print(
-                            f"FIXME: Skipping {key} because it's a word embedding or output layer,"
-                            "and something about padding changes under TP."
-                        )
-                        continue
-                    raise AssertionError(msg)
-
         assert (
             lt.shape == rt.shape and lt.dtype == rt.dtype
         ), f"Tensor meta mismatch for {key}: {lt.shape}/{lt.dtype} vs {rt.shape}/{rt.dtype}"
@@ -249,73 +173,38 @@ def _assert_optimizer_tensors_equal(
     assert some_non_zero, "No non-zero tensors found in this comparison"
 
 
-def load_dist_checkpoint_pt(
-    ckpt_dir,
-    metadata_ckpt_dir=None,
-    pattern=r"optimizer",
-    device="cpu",
-    return_full_empty: bool = False,
-):
-    """Return {full_key: tensor} for every tensor whose key matches *pattern*."""
-    meta_ckpt_dir = Path(metadata_ckpt_dir or ckpt_dir)
-    meta_reader = FileSystemReader(str(meta_ckpt_dir))
-
-    # --- fast metadata pass (no tensor data yet) -----------------------------
-    meta = meta_reader.read_metadata()  # tiny JSON read
-    tmeta = meta.state_dict_metadata  # key ➜ TensorMetadata
-    if return_full_empty:
-        wanted = [k for k in tmeta if hasattr(tmeta[k], "size")]
-    else:
-        wanted = [k for k in tmeta if re.search(pattern, k) and hasattr(tmeta[k], "size")]
-    if not wanted:
-        raise ValueError(f"No keys matching /{pattern}/ in {ckpt_dir}")
-
-    # --- build "empty" placeholders -----------------------------------------
-    placeholders = {
-        k: torch.empty(tuple(tmeta[k].size), dtype=tmeta[k].properties.dtype, device=device)
-        for k in wanted
+def load_first_moments(ckpt_dir):
+    """Read the global, per-parameter Adam first moments on CPU."""
+    reader = FileSystemReader(str(ckpt_dir))
+    state = {
+        key: torch.empty(entry.size, dtype=entry.properties.dtype)
+        for key, entry in reader.read_metadata().state_dict_metadata.items()
+        if key.startswith("optimizer.state.") and key.endswith(".exp_avg")
     }
-    if return_full_empty:
-        return placeholders
-    # --- stream just those tensors (no process-group needed) -----------------
-    data_reader = FileSystemReader(str(ckpt_dir))
-
+    if not state:
+        raise ValueError(f"No Adam first moments in {ckpt_dir}")
     load(
-        state_dict=placeholders,
-        storage_reader=data_reader,
-        no_dist=True,  # switches off all collectives
+        state_dict=state,
+        storage_reader=reader,
+        no_dist=True,
+        planner=DefaultLoadPlanner(flatten_state_dict=False),
     )
-    return placeholders  # dict[str, Tensor]
+    return state
 
 
 def test_optimizer_states_match(checkpoint_dirs):
-    """
-    Compare optimizer state across provided torch_dist checkpoints:
-    - Keys: ensure the set of optimizer tensor keys match across checkpoints
-    - Values: ensure corresponding tensors are equal (allclose)
-    - Structure (non-tensor common state): ensure common optimizer structures match
-    """
+    """Compare logical Adam gradients across DCP checkpoints after a single step."""
     assert len(checkpoint_dirs) > 1, "This test requires 2 or more checkpoints <dir1> [<dir2> ...]."
 
     base_dir = checkpoint_dirs[0]
 
-    # Compare optimizer tensors
-    base_plain = load_dist_checkpoint_pt(base_dir)
-    base_empty = load_dist_checkpoint_pt(base_dir, return_full_empty=True, device="meta")
-    base_opt_tensors = _filter_optimizer_tensors(base_plain)
-    assert base_opt_tensors, f"No optimizer tensors found in checkpoint: {base_dir}"
+    base_opt_tensors = load_first_moments(base_dir)
     assertions = []
     for other_dir in checkpoint_dirs[1:]:
         try:
-            other_plain = load_dist_checkpoint_pt(other_dir)
-            other_empty = load_dist_checkpoint_pt(other_dir, return_full_empty=True, device="meta")
-            other_opt_tensors = _filter_optimizer_tensors(other_plain)
-            assert other_opt_tensors, f"No optimizer tensors found in checkpoint: {other_dir}"
-            _assert_optimizer_tensors_equal(
-                base_opt_tensors, other_opt_tensors, base_empty, other_empty
-            )
+            other_opt_tensors = load_first_moments(other_dir)
+            _assert_optimizer_tensors_equal(base_opt_tensors, other_opt_tensors)
             print(f"Optimizer tensors match for {base_dir} and {other_dir}")
-            del other_plain
             del other_opt_tensors
         except AssertionError as e:
             msg = f"AssertionError comparing {base_dir} to {other_dir}:\n{e}"
@@ -328,8 +217,6 @@ def main():
     parser = ArgumentParser(
         description="Given checkpoints saved with adam b1,b2=0 trained for one step, "
         "we can check that the gradients match under different training configurations. "
-        "Currently this test script has some hard-coded assumptions for GPT style models, "
-        "namely which layers are RowParallel and require different unsharding logic."
     )
     parser.add_argument(
         "checkpoints", nargs="+", type=Path, help="Path to the checkpoints to compare"

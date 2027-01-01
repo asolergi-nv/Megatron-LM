@@ -2,7 +2,6 @@
 
 import ast
 import builtins
-import copy
 import dataclasses
 import enum
 import importlib
@@ -15,7 +14,7 @@ import warnings
 from argparse import ArgumentParser, Namespace, _ArgumentGroup
 from copy import deepcopy
 from dataclasses import Field, fields
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 import torch
 import torch.nn.functional as F
@@ -689,8 +688,7 @@ def gpt_config_from_args(
 def _hybrid_inference_stack_spec(spec: list[str], wide_residual: bool) -> ModuleSpec | None:
     """Return the inference_optimized counterpart of a HybridStack training --spec.
 
-    Checkpoints record their training spec, which --use-checkpoint-args restores; its inference
-    sibling keeps the layer types, e.g. gated_delta_product_stack_spec ->
+    The inference spec keeps the layer types of the training spec, e.g. gated_delta_product_stack_spec ->
     wide_residual_gated_delta_product_inference_stack_spec (GDP rather than Mamba). Aliases such
     as gdp_stack_spec resolve through the spec object they name. Returns None if the module
     defines no counterpart.
@@ -936,58 +934,6 @@ def checkpoint_config_from_args(args: Namespace) -> CheckpointConfig:
         if hasattr(args, f"no_{name}"):
             kwargs[name] = not getattr(args, f"no_{name}")
     return CheckpointConfig(**kwargs)
-
-
-def project_checkpoint_policy(
-    args: Namespace, checkpoint: CheckpointConfig, **overrides: Any
-) -> Namespace:
-    """The inverse of ``checkpoint_config_from_args``: a shallow copy of ``args`` whose
-    checkpoint-owned names reflect ``checkpoint``, with ``overrides`` (field name to value) in
-    place of the section's values: the directory and format of a conversion save.
-
-    Used for the argument namespace persisted in a checkpoint, so that saved arguments describe
-    the policy that produced the file; neither the live namespace nor the section is written.
-
-    Only local recovery and offline checkpoint tools still serialize arguments.
-    The native persistent checkpoint stores the training state directly.
-    """
-    missing = object()
-    aliased_fields = frozenset(
-        ("save_optim", "save_rng", "load_optim", "load_rng")
-    )
-    unknown = set(overrides) - {item.name for item in fields(CheckpointConfig)}
-    if unknown:
-        raise TypeError(f"not checkpoint fields: {sorted(unknown)}")
-    values = {item.name: getattr(checkpoint, item.name) for item in fields(CheckpointConfig)}
-    values.update(overrides)
-    projected = copy.copy(args)
-    defaults = {item.name: item.default for item in fields(CheckpointConfig)}
-    for item in fields(CheckpointConfig):
-        value = values[item.name]
-        if item.name in aliased_fields:
-            # A namespace built in Python may carry the canonical name; it follows the policy.
-            # The CLI spellings are handled below.
-            if hasattr(args, item.name):
-                setattr(projected, item.name, value)
-            continue
-        # A field with no CLI flag (most_recent_k) is added only when it departs from its default.
-        if hasattr(args, item.name) or value != item.default:
-            setattr(projected, item.name, value)
-    # An alias that already agrees with the policy keeps its spelling (an unset store_true flag
-    # is None, not False), so a CLI run's saved arguments are byte-identical to the parsed ones.
-    # A namespace with neither spelling gets the alias when the value departs from the default,
-    # which is what the factory would otherwise reconstruct.
-    for name in ("save_optim", "save_rng", "load_optim", "load_rng"):
-        alias, value = f"no_{name}", values[name]
-        if hasattr(args, alias):
-            if bool(getattr(args, alias)) != (not value):
-                setattr(projected, alias, not value)
-        elif not hasattr(args, name) and value != defaults[name]:
-            setattr(projected, alias, not value)
-    use_dist_ckpt = values["ckpt_format"] != "torch"
-    if getattr(args, "use_dist_ckpt", missing) != use_dist_ckpt:
-        projected.use_dist_ckpt = use_dist_ckpt
-    return projected
 
 
 # args attribute -> Megatron Core GPTDatasetConfig field, as the legacy entry-point factories read

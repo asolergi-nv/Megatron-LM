@@ -26,7 +26,7 @@ messages of fixed sizes, so a model that runs in one exchanges the rows another 
 
 import math
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -35,9 +35,6 @@ from torch import Tensor, nn
 
 from megatron.bridge.models.deepseek.deepseek_v41.modeling import ops
 from megatron.bridge.models.deepseek.deepseek_v41.modeling.projection import linear, project
-
-if TYPE_CHECKING:
-    from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 
 _TABLE_SHIFT = 40
 """Bit position of the table number in a packed (table, local row) request."""
@@ -537,37 +534,6 @@ class V41EngramEmbedding(nn.Module):
             output = _PickRows.apply(returned.flatten(0, 2), picks)
         return output.view(*rows.shape, self.embedding_dim)
 
-    def sharded_state_dict(
-        self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict | None = None
-    ) -> "ShardedStateDict":
-        """Describe every table by its global shape and this rank's row offset."""
-        from megatron.core.dist_checkpointing.mapping import ShardedTensor
-
-        del metadata
-        prepend = len(sharded_offsets)
-        replica = dist.get_rank(self.expt_dp_group) if self.expt_dp_group is not None else 0
-        state = {}
-        for index, table in enumerate(self.tables):
-            global_shape = [1] * prepend + [table.global_num_embeddings, self.embedding_dim]
-            global_offset = [0] * prepend + [table.row_start, 0]
-            for axis, rank_offset, fragmentation in sharded_offsets:
-                global_shape[axis] = fragmentation
-                global_offset[axis] = rank_offset
-            key = f"{prefix}tables.{index}.weight"
-            state[key] = ShardedTensor(
-                key=key,
-                data=table.weight,
-                dtype=table.weight.dtype,
-                local_shape=tuple(table.weight.shape),
-                global_shape=tuple(global_shape),
-                global_offset=tuple(global_offset),
-                axis_fragmentations=None,
-                replica_id=(0, 0, replica),
-                prepend_axis_num=prepend,
-            )
-        return state
-
-
 class V41Engram(nn.Module):
     """Look up the n-grams ending at every token and add a gated value to the residual streams.
 
@@ -697,31 +663,3 @@ class V41Engram(nn.Module):
             self.eps,
         )
         return updated.flatten(-2)
-
-    def sharded_state_dict(
-        self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict | None = None
-    ) -> "ShardedStateDict":
-        """Replicated projection and gate weights, and the row-sharded tables."""
-        from megatron.core.transformer.utils import (
-            ensure_metadata_has_dp_cp_group,
-            make_sharded_tensors_for_checkpoint,
-        )
-
-        metadata = ensure_metadata_has_dp_cp_group(metadata)
-        replicated = {
-            name: tensor
-            for name, tensor in self.state_dict(prefix="", keep_vars=True).items()
-            if not name.startswith("embedding.")
-        }
-        state = make_sharded_tensors_for_checkpoint(
-            replicated,
-            prefix,
-            {},
-            sharded_offsets,
-            tp_group=self.tp_group,
-            dp_cp_group=metadata["dp_cp_group"],
-        )
-        state.update(
-            self.embedding.sharded_state_dict(f"{prefix}embedding.", sharded_offsets, metadata)
-        )
-        return state

@@ -134,7 +134,6 @@ def test_megatron_fsdp_user_buffer_registration_matches_version(monkeypatch, ver
     args.use_megatron_fsdp = True
     args.megatron_fsdp_version = version
     args.nccl_ub = True
-    args.ckpt_format = "fsdp_dtensor"
     args = validate_args(args)
     assert args.fsdp_manual_registration is (version == 1)
     assert not args.fsdp_double_buffer
@@ -1566,8 +1565,6 @@ def _make_args(**overrides):
             "no_load_optim": False,
             "no_load_rng": False,
             # CheckpointConfig custom argparse dest names
-            "ckpt_fully_parallel_save": True,
-            "ckpt_fully_parallel_load": False,
             # ProfilingConfig: use_nsys_profiler is exposed as --profile on the CLI
             "profile": False,
             # RerunStateMachineConfig: field is check_for_nan_in_loss, CLI flag is check_for_nan_in_loss_and_grad
@@ -1652,7 +1649,6 @@ def test_optimizer_model_constraints_use_the_model_owner(native_model, valid, co
     args.micro_batch_size = 1
     args.global_batch_size = 1
     # The step-overlap path needs the torch format; the layer-wise optimizer rejects it.
-    args.ckpt_format = "torch" if constraint == "vpp" else "torch_dist"
     args.use_distributed_optimizer = True
     args.optimizer = "adam" if constraint == "vpp" else "muon"
     args.overlap_param_gather = constraint == "vpp"
@@ -1715,43 +1711,6 @@ def test_mxfp8_param_gather_optimizer_step_overlap(monkeypatch, param_gather, st
         assert args.reuse_grad_buf_for_mxfp8_param_ag is param_gather
 
 
-@pytest.mark.parametrize("optimizer", ["adam", "sgd", "muon", "dist_muon"])
-def test_legacy_checkpoint_gloo_requirement_uses_effective_optimizer(monkeypatch, optimizer):
-    args = _minimal_training_args(monkeypatch)
-    args.optimizer = optimizer
-    args.use_distributed_optimizer = True
-    args.use_gloo_process_groups = False
-    args.ckpt_format = "torch"
-    with pytest.raises(AssertionError) if optimizer in ("adam", "sgd") else nullcontext():
-        validate_args(args)
-
-
-@pytest.mark.parametrize(
-    ("optimizer", "distributed", "layer_wise"),
-    [
-        ("adam", True, False),
-        ("muon", True, False),
-        ("dist_muon", False, False),
-        ("muon", False, True),
-    ],
-)
-def test_mem_efficient_reshardable_checkpoint_gloo_requirement(
-    monkeypatch, optimizer, distributed, layer_wise
-):
-    """Every optimizer that builds a DistributedOptimizer needs Gloo for the mem-efficient
-    fully reshardable format, including the one the layer-wise path builds for Muon."""
-    args = _minimal_training_args(monkeypatch)
-    args.optimizer = optimizer
-    args.use_distributed_optimizer = distributed
-    args.use_layer_wise_distributed_optimizer = layer_wise
-    args.use_gloo_process_groups = False
-    args.ckpt_format = "torch_dist"
-    args.dist_ckpt_optim_fully_reshardable = True
-    args.distrib_optim_fully_reshardable_mem_efficient = True
-    with pytest.raises(AssertionError, match="fully-reshardable-mem-efficient"):
-        validate_args(args)
-
-
 class TestCheckpointConfigMapping:
     """Test the boolean inversions and custom dest mappings for CheckpointConfig."""
 
@@ -1786,36 +1745,6 @@ class TestCheckpointConfigMapping:
     def test_no_load_rng_true_means_load_rng_false(self, patch_training_helpers):
         result = pretrain_cfg_container_from_args(_make_args(no_load_rng=True))
         assert result.checkpoint.load_rng is False
-
-    def test_ckpt_fully_parallel_save_mapping(self, patch_training_helpers):
-        """ckpt_fully_parallel_save in args maps to fully_parallel_save in CheckpointConfig."""
-        assert (
-            pretrain_cfg_container_from_args(
-                _make_args(ckpt_fully_parallel_save=True)
-            ).checkpoint.fully_parallel_save
-            is True
-        )
-        assert (
-            pretrain_cfg_container_from_args(
-                _make_args(ckpt_fully_parallel_save=False)
-            ).checkpoint.fully_parallel_save
-            is False
-        )
-
-    def test_ckpt_fully_parallel_load_mapping(self, patch_training_helpers):
-        """ckpt_fully_parallel_load in args maps to fully_parallel_load in CheckpointConfig."""
-        assert (
-            pretrain_cfg_container_from_args(
-                _make_args(ckpt_fully_parallel_load=True)
-            ).checkpoint.fully_parallel_load
-            is True
-        )
-        assert (
-            pretrain_cfg_container_from_args(
-                _make_args(ckpt_fully_parallel_load=False)
-            ).checkpoint.fully_parallel_load
-            is False
-        )
 
     def test_direct_checkpoint_fields_from_args(self, patch_training_helpers):
         """Checkpoint fields with 1-to-1 name mapping are pulled directly from args."""

@@ -111,7 +111,7 @@ def _write_and_load_run_config(model_config, path):
     _write_run_config(model_config, path)
     # The loader expects a torch_dist checkpoint; this test only exercises its config path.
     with patch.object(
-        checkpoint_module.dist_checkpointing, "check_is_distributed_checkpoint", return_value=True
+        checkpoint_module, "find_checkpoint", side_effect=lambda path, step=None: path
     ):
         loaded, _ = checkpoint_module.load_model_config(path)
     return loaded
@@ -189,7 +189,7 @@ def _export_config(model_config, reference_path, checkpoint_path):
     _write_run_config(model_config, checkpoint_path)
     # The loader expects a torch_dist checkpoint; this test only exercises its config path.
     with patch.object(
-        checkpoint_module.dist_checkpointing, "check_is_distributed_checkpoint", return_value=True
+        checkpoint_module, "find_checkpoint", side_effect=lambda path, step=None: path
     ):
         bridge = AutoBridge.from_auto_config(str(checkpoint_path), str(reference_path))
     return bridge.hf_pretrained

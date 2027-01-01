@@ -51,7 +51,6 @@ from megatron.bridge.models.inkling.inkling2.modeling.ops import (
     length_scaling_tau,
     static_short_conv,
 )
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.transformer_engine import TEColumnParallelLinear, TERowParallelLinear
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -63,11 +62,7 @@ from megatron.core.tensor_parallel.mappings import (
     scatter_to_sequence_parallel_region,
 )
 from megatron.core.transformer.module import MegatronModule
-from megatron.core.transformer.utils import (
-    capped_causal_attention_fraction,
-    ensure_metadata_has_dp_cp_group,
-    make_sharded_tensors_for_checkpoint,
-)
+from megatron.core.transformer.utils import capped_causal_attention_fraction
 
 _compiled_flex_attention = None
 # FlexAttention's default sparse block size.
@@ -598,25 +593,6 @@ class Inkling2Attention(MegatronModule):
             is_expert=False,
             tp_group=self.tp_group,
         )
-
-    def sharded_state_dict(
-        self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict | None = None
-    ) -> ShardedStateDict:
-        """Declare the tensor-parallel axes of the directly owned parameters."""
-        sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
-        metadata = ensure_metadata_has_dp_cp_group(metadata)
-        direct = {name: getattr(self, name) for name in self._tp_axes}
-        sharded_state_dict.update(
-            make_sharded_tensors_for_checkpoint(
-                direct,
-                prefix,
-                dict(self._tp_axes),
-                sharded_offsets,
-                tp_group=self.tp_group,
-                dp_cp_group=metadata["dp_cp_group"],
-            )
-        )
-        return sharded_state_dict
 
     def _gather(self, tensor: torch.Tensor) -> torch.Tensor:
         if not self.sequence_parallel:

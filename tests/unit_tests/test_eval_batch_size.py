@@ -226,7 +226,6 @@ class TestEvalBatchSizeDivisibilityWithGTP:
         )
         args.context_parallel_size = cp
         args.tensor_parallel_num_sequence_shards = sequence_shards
-        args.ckpt_format = "torch_dist"
         validate_args(args)
         assert args.batch_parallel_size == samples
         assert args.eval_global_batch_size // (args.eval_micro_batch_size * samples) == 1
@@ -254,7 +253,6 @@ class TestEvalBatchSizeDivisibilityWithGTP:
         args = self._build_args(monkeypatch, 64, samples, cli_args=cli_args)
         args.world_size = 128
         args.global_batch_size = 128
-        args.ckpt_format = "torch_dist"
         validate_args(args)
         assert args.context_parallel_size == total_cp
         assert args.data_parallel_size == 1

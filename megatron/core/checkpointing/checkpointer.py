@@ -189,10 +189,10 @@ class Checkpointer:
         return {f"train_state.{k}": v for k, v in self.progress.state_dict().items()}
 
     @torch.no_grad()
-    def state_dict(self):
+    def state_dict(self, *, local=False):
         """Export local weight and Adam views plus tensor-only restart metadata."""
         save_optim = self.config.save_optim and self.optimizer is not None
-        result = self.state.tensors(save_optim)
+        result = self.state.tensors(save_optim, local=local)
         result[_HEADER] = torch.tensor(_VERSION)
         result["megatron.model"] = _pack(self.model_spec)
         result["megatron.topology"] = torch.tensor(self.topology)
@@ -222,6 +222,53 @@ class Checkpointer:
             process_group=self.group,
             planner=dcp.DefaultSavePlanner(flatten_state_dict=False),
         )
+
+    def save_local(self, manager):
+        """Hand NVRx a per-rank snapshot without checkpoint mapping or TP deduplication."""
+        from nvidia_resiliency_ext.checkpointing.local.basic_state_dict import (
+            BasicTensorAwareStateDict,
+        )
+
+        # BasicTensorAwareStateDict requires CUDA tensors. The synchronous manager
+        # stages them to CPU itself, so leave live CUDA storage in place.
+        snapshot = {
+            key: value.detach().to(device="cuda")
+            for key, value in self.state_dict(local=True).items()
+        }
+        manager.save(BasicTensorAwareStateDict(snapshot), self.progress.iteration)
+
+    @torch.no_grad()
+    def load_local(self, manager):
+        """Restore the same rank's physical slices from the local fault-recovery manager."""
+        snapshot, _ = manager.load()
+        source = snapshot.state_dict
+        resume_optim = self.optimizer is not None and self.config.load_optim
+        with self._validate():
+            if (
+                source[_HEADER].item() != _VERSION
+                or tuple(source["megatron.topology"].tolist()) != self.topology
+                or _unpack(source["megatron.model"].cpu()) != self.model_spec
+            ):
+                raise ValueError("Local recovery requires the original model and topology")
+            decoded = {
+                k: _unpack(v.cpu())
+                for k, v in source.items()
+                if k.startswith("optimizer.groups.") or k in ("scheduler", f"rng.rank_{self.rank}")
+            }
+            if resume_optim:
+                restore_groups(self.state.optimizers, decoded)
+            targets = self.state.tensors(resume_optim, local=True)
+            for name, value in targets.items():
+                saved = source.get(name)
+                if saved is None or saved.shape != value.shape or saved.dtype != value.dtype:
+                    raise ValueError(f"Local checkpoint ownership changed for {name}")
+            if self.config.load_rng and f"rng.rank_{self.rank}" not in decoded:
+                raise ValueError("Missing local RNG stream")
+            if resume_optim and self.scheduler is not None and "scheduler" not in decoded:
+                raise ValueError("Missing local scheduler state")
+        for name, value in targets.items():
+            value.copy_(source[name])
+        self._finish_load(source, decoded, resume_optim, self.config.load_rng, False)
 
     def _read(self, reader, state):
         dcp.load(
@@ -296,6 +343,9 @@ class Checkpointer:
         self._read(reader, tensors)
         for live, staged in copies:
             live.copy_(staged)
+        self._finish_load(small, decoded, resume_optim, resume_rng, weights_only)
+
+    def _finish_load(self, small, decoded, resume_optim, resume_rng, weights_only):
         if self.optimizer is not None:
             self.optimizer.quantize_and_sync_model_params_from_main_params()
         if not weights_only:

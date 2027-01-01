@@ -51,8 +51,6 @@ from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer, TransformerLayerSubmodules
-from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group
-from megatron.core.utils import get_pg_rank
 
 if TYPE_CHECKING:
     from megatron.core.inference.contexts import BaseInferenceContext
@@ -607,7 +605,7 @@ class MuseGlimmerModel(HybridModel):
     def _accept_omitted_norm_extra_state(module: nn.Module, incompatible_keys: Any) -> None:
         """Let strict loading accept the empty norm extra states that saving omits.
 
-        ``sharded_state_dict`` leaves these norms' ``_extra_state`` out of checkpoints while it
+        The previous exporter left these norms' ``_extra_state`` out of checkpoints while it
         is empty, so a missing key is accepted only under that same condition. Keys may carry
         a wrapper's prefix.
         """
@@ -632,33 +630,6 @@ class MuseGlimmerModel(HybridModel):
         missing[:] = [
             key for key in missing if not (key.endswith(suffixes) and omitted_on_save(key))
         ]
-
-    def sharded_state_dict(
-        self,
-        prefix: str = "",
-        sharded_offsets: tuple[tuple[int, int, int], ...] = (),
-        metadata: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Return a backend-stable Muse checkpoint schema.
-
-        Transformer Engine affine norms add empty ``_extra_state`` objects that
-        the explicit local fallback does not expose. Omitting only those empty
-        objects keeps checkpoints backend-interchangeable without relaxing
-        strict loading for parameters or stateful Transformer Engine modules.
-        """
-        metadata = ensure_metadata_has_dp_cp_group(metadata)
-        sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
-        replica_id = (0, get_pg_rank(self.tp_group), get_pg_rank(metadata["dp_cp_group"]))
-        for key in list(sharded_state_dict):
-            if key.endswith(self._CENTERED_NORM_WEIGHT_SUFFIXES):
-                sharded_state_dict[key].replica_id = replica_id
-            elif key.endswith(self._EMPTY_NORM_EXTRA_STATE_SUFFIXES):
-                extra_state = sharded_state_dict.pop(key)
-                if _has_extra_state(getattr(extra_state, "data", None)):
-                    raise ValueError(
-                        f"Muse Transformer Engine norm extra state must be empty: {key}."
-                    )
-        return sharded_state_dict
 
     def freeze(
         self,

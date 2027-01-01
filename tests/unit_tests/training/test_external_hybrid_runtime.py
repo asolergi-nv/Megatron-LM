@@ -10,7 +10,6 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from megatron.core.models.gpt import GPTModel
 from megatron.core.models.hybrid import MTPSplit, PipelineSplit
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.models.hybrid.layers.utils import create_layer_config
@@ -21,7 +20,6 @@ from megatron.core.transformer.module import Float16Module, MegatronModule
 from megatron.core.transformer.moe.moe_layer_config import MoELayerConfig
 from megatron.core.transformer.multi_latent_attention import MLASelfAttention
 from megatron.core.transformer.transformer_config import MLATransformerConfig, TransformerConfig
-from megatron.training import checkpointing
 from megatron.training.models import HybridModelConfig, LLaVAModelConfig
 from megatron.training.training import (
     _hybrid_config_list_moe_logging_metadata,
@@ -330,92 +328,6 @@ def test_builtin_hash_metadata_with_external_non_moe_layer():
 def test_external_non_moe_config_does_not_enable_moe_metrics():
     config = _config()
     assert _moe_metadata(config, [config] * config.num_layers) == ([], 3, 0, 0)
-
-
-def test_saved_hybrid_family_preserves_checkpoint_policy_and_runtime_args(run_config):
-    config = _config(mtp_num_layers=2)
-    model = Mock(spec=HybridModel)
-    model.config = config
-    model.hybrid_layer_config_list = [config, config, config, MTPSplit, config, MTPSplit, config]
-    model.state_dict_for_save_checkpoint.return_value = {"weight": 1}
-    args = Namespace(
-        ckpt_format="torch_dist",
-        save="/old",
-        no_save_optim=False,
-        padded_vocab_size=16,
-        is_hybrid_model=False,
-        mtp_num_layers=None,
-    )
-    original_args = vars(args).copy()
-    run_config.checkpoint.save = "/configured"
-    run_config.checkpoint.save_optim = False
-    run_config.tokenizer.padded_vocab_size = 32
-
-    state = checkpointing.generate_state_dict(
-        args, [model], None, None, None, iteration=3, ckpt_format="torch", save="/actual"
-    )
-
-    saved_args = state["args"]
-    assert saved_args.uses_hybrid_layer_config_list is True
-    assert saved_args.mtp_num_layers == 2
-    assert saved_args.ckpt_format == "torch"
-    assert saved_args.save == "/actual"
-    assert saved_args.no_save_optim is True
-    assert saved_args.padded_vocab_size == 32
-    assert vars(args) == original_args
-    assert state["model"] == {"weight": 1}
-    # A Python provider can supply the model even when the saved launcher config describes GPT.
-    assert checkpointing._maybe_setup_gpt_to_hybrid_load(
-        run_config.model,
-        saved_args,
-        [model],
-        load_optim=True,
-        saved_save_optim=False,
-        checkpoint_model=run_config.model.as_dict(),
-    ) == (None, False)
-
-
-def test_checkpoint_layer_list_selects_native_load_without_saved_args():
-    config = _config()
-    model_config = HybridModelConfig(transformer=config, hybrid_layer_config_list=[config] * 3)
-    options = dict(
-        load_optim=False, saved_save_optim=False, checkpoint_model=model_config.as_dict()
-    )
-    assert checkpointing._maybe_setup_gpt_to_hybrid_load(
-        model_config, None, [Mock(spec=HybridModel)], **options
-    ) == (None, False)
-    # A concrete GPT decoder takes precedence over a stale Hybrid run config.
-    gpt = _bare(LLaVAModel, config, add_decoder=True, language_model=Mock(spec=GPTModel))
-    with pytest.raises(RuntimeError, match="non-hybrid model"):
-        checkpointing._maybe_setup_gpt_to_hybrid_load(model_config, None, [gpt], **options)
-
-
-def test_pattern_checkpoint_can_be_loaded_after_conversion_to_gpt(run_config):
-    model = Mock(spec=HybridModel)
-    model.hybrid_layer_config_list = None
-    args = Namespace(hybrid_layer_pattern="*-", is_hybrid_model=True)
-    state = checkpointing.generate_state_dict(args, [model], None, None, None, ckpt_format="torch")
-    # The offline converter clears the pattern when it writes the target GPT checkpoint.
-    state["args"].hybrid_layer_pattern = None
-    assert checkpointing._maybe_setup_gpt_to_hybrid_load(
-        run_config.model, state["args"], [object()], load_optim=False, saved_save_optim=False
-    ) == (None, False)
-
-
-def test_external_layer_keeps_config_list_gpt_conversion_restriction(run_config):
-    config = _config()
-    run_config.model = HybridModelConfig(transformer=config, hybrid_layer_pattern="*-")
-    model = Mock(spec=HybridModel)
-    model.hybrid_layer_pattern = None
-    model.hybrid_layer_config_list = [config] * config.num_layers
-    with pytest.raises(RuntimeError, match="requires --hybrid-layer-pattern"):
-        checkpointing._maybe_setup_gpt_to_hybrid_load(
-            run_config.model,
-            Namespace(hybrid_layer_pattern=None),
-            [model],
-            load_optim=False,
-            saved_save_optim=False,
-        )
 
 
 def test_external_layer_fields_are_recorded_in_run_config(run_config, tmp_path):

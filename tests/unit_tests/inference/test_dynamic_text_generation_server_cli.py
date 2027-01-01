@@ -39,7 +39,6 @@ def test_deferred_bootstrap_resolves_detected_model(monkeypatch, family, padded_
     monkeypatch.setattr(global_vars, "_GLOBAL_ARGS", args)
     monkeypatch.setattr(legacy_server, "parse_and_validate_args", lambda **kwargs: args)
     monkeypatch.setattr(legacy_server.sys, "argv", ["server"])
-    monkeypatch.setattr(legacy_server, "_print_resolved_args", lambda *args: None)
     monkeypatch.setattr(legacy_server.torch.distributed, "get_rank", lambda: 0)
     monkeypatch.setattr(
         argument_utils,
@@ -52,19 +51,15 @@ def test_deferred_bootstrap_resolves_detected_model(monkeypatch, family, padded_
     def initialize_without_tokenizer(*, build_tokenizer):
         assert not build_tokenizer
         global_vars.initialize_runtime_services(args, build_tokenizer=False)
-        # Model selection is intentionally deferred until checkpoint discovery.
         assert global_vars.get_run_config().model is None
-
-    def detect(args, **kwargs):
         assert global_vars._GLOBAL_TOKENIZER is None
-        if family in ("hybrid", "mimo"):
-            args.hybrid_layer_pattern = "M*"
-        if family == "mimo":
-            args.mimo_checkpoint_prefix_map = {"language_model.": "model.llm."}
-        return family in ("llava", "mimo")
 
+    if family in ("hybrid", "mimo"):
+        args.hybrid_layer_pattern = "M*"
+    if family == "mimo":
+        args.mimo_checkpoint_prefix_map = {"language_model.": "model.llm."}
+    args.vision_model_type = "clip" if family in ("llava", "mimo") else None
     monkeypatch.setattr(legacy_server, "initialize_megatron", initialize_without_tokenizer)
-    monkeypatch.setattr(legacy_server, "_detect_vlm_from_checkpoint", detect)
     _, is_vlm = legacy_server.parse_args_and_detect_vlm(
         extra_args_provider=None, args_defaults={}, user_passed_attrs=set()
     )

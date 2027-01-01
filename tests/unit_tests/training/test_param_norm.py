@@ -464,7 +464,6 @@ def test_layer_wise_muon_grad_norm_uses_expert_tp_group_for_row_parallel_bias():
                 muon_tp_mode="duplicated",
             ),
             [model],
-            use_gloo_process_groups=False,
             pg_collection=pg_collection,
         )
 
@@ -535,7 +534,6 @@ def test_layer_wise_param_norm_counts_owners_before_param_sync(run_config, exper
                 muon_tp_mode="duplicated",
             ),
             [model],
-            use_gloo_process_groups=False,
             pg_collection=pg_collection,
         )
         # The Adam params belong to sibling DistOpts, which mark their params DP-sharded too.

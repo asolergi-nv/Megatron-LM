@@ -13,7 +13,6 @@ import torch.nn.functional as F
 from megatron.core.ssm import gated_delta_product as gdp
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.arguments import _add_network_size_args
-from megatron.training.checkpointing import CheckpointType, load_args_from_checkpoint
 
 
 def _mixer(clamp_value, *, backend="fla", chunkwise_cp=True):
@@ -206,37 +205,3 @@ def test_g_clamp_rejects_invalid_values(value):
         TransformerConfig(
             num_layers=1, hidden_size=16, num_attention_heads=2, gdp_g_clamp_value=value
         )
-
-
-@pytest.mark.parametrize(
-    "saved,current,expected",
-    [
-        ("missing", None, None),
-        ("missing", 50.0, 50.0),
-        (None, 50.0, 50.0),
-        (80.0, None, 80.0),
-        (80.0, 50.0, 50.0),
-    ],
-)
-def test_checkpoint_g_clamp_restore_respects_explicit_cli(saved, current, expected):
-    checkpoint_args = SimpleNamespace()
-    if saved != "missing":
-        checkpoint_args.gdp_g_clamp_value = saved
-    args = SimpleNamespace(
-        load="checkpoint",
-        iteration=0,
-        gdp_g_clamp_value=current,
-        use_tokenizer_model_from_checkpoint_args=False,
-        use_mp_args_from_checkpoint_args=False,
-    )
-    with patch(
-        "megatron.training.checkpointing._load_base_checkpoint",
-        return_value=(
-            {"args": checkpoint_args, "iteration": 12},
-            "checkpoint",
-            False,
-            CheckpointType.LEGACY,
-        ),
-    ):
-        restored_args, _ = load_args_from_checkpoint(args)
-    assert restored_args.gdp_g_clamp_value == expected

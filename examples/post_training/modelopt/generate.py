@@ -22,8 +22,8 @@ from megatron.post_training.model_config import (
 from megatron.post_training.utils import report_current_memory_info
 from megatron.training import get_args, initialize_megatron
 from megatron.training.arguments import parse_and_validate_args
-from megatron.training.checkpointing import load_checkpoint
-from megatron.training.global_vars import set_run_config
+from megatron.training.checkpointing import load_weights
+from megatron.training.global_vars import get_run_config, set_run_config
 from megatron.training.utils import print_rank_0
 
 warnings.filterwarnings('once')
@@ -128,7 +128,7 @@ if __name__ == "__main__":
     tokenizer = get_hf_tokenizer()
 
     if cfg.checkpoint.load is not None:
-        load_checkpoint(model, None, None, strict=not args.untie_embeddings_and_output_weights)
+        load_weights(model, get_run_config().checkpoint.load)
         print_rank_0("Done loading checkpoint")
 
     unwrapped_model = unwrap_model(model)[0]

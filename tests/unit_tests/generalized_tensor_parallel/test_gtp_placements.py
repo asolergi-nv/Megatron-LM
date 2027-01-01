@@ -8,11 +8,7 @@ import torch
 
 from megatron.core.tensor_parallel import generalized_tensor_parallelism as gtp
 from megatron.core.tensor_parallel import gtp_placements
-from megatron.core.tensor_parallel.gtp_api import (
-    apply_gtp_checkpoint_offsets,
-    is_gtp_empty_local_shard,
-    is_gtp_row_sharded,
-)
+from megatron.core.tensor_parallel.gtp_api import is_gtp_empty_local_shard, is_gtp_row_sharded
 from megatron.core.tensor_parallel.gtp_placements import (
     GTPCollectiveResult,
     GTPPlacement,
@@ -158,41 +154,6 @@ def test_placement_descriptors_and_gtp_api_queries():
         get_gtp_placement("unknown_layout")
     with pytest.raises(ValueError, match="matrix_shape"):
         WholeMatrixPlacement().unsharded_shape_padded(wm_empty)
-
-
-def test_apply_gtp_checkpoint_offsets(monkeypatch):
-    fake_group = SimpleNamespace(size=lambda: 4, rank=lambda: 3)
-    monkeypatch.setattr(gtp_placements, "get_pg_rank", lambda g: g.rank())
-    monkeypatch.setattr(gtp_placements, "get_pg_size", lambda g: g.size())
-
-    # Row-sharded with TP on axis 0 produces a composite axis-0 offset.
-    row_p = SimpleNamespace(
-        is_gtp_weight_remat=True, group=fake_group, gtp_placement=RowShardPlacement()
-    )
-    offsets_tp0 = [(1, 1, 2)]
-    apply_gtp_checkpoint_offsets(
-        row_p, offsets_tp0, tp_axis=0, tp_rank=1, tp_size=2, prepend_axis_num=1
-    )
-    assert offsets_tp0 == [(1, 7, 8)]
-
-    # Row-sharded with TP on axis 1 appends a separate axis-0 GTP offset.
-    offsets_tp1 = [(2, 1, 2)]
-    apply_gtp_checkpoint_offsets(
-        row_p, offsets_tp1, tp_axis=1, tp_rank=1, tp_size=2, prepend_axis_num=1
-    )
-    assert offsets_tp1 == [(2, 1, 2), (1, 3, 4)]
-
-    # Whole-matrix leaves TP offsets unchanged.
-    wm_p = SimpleNamespace(
-        is_gtp_weight_remat=True,
-        group=fake_group,
-        gtp_placement=WholeMatrixPlacement(has_local_shard=True, matrix_shape=(16, 8)),
-    )
-    offsets_wm = [(1, 1, 2)]
-    apply_gtp_checkpoint_offsets(
-        wm_p, offsets_wm, tp_axis=0, tp_rank=1, tp_size=2, prepend_axis_num=1
-    )
-    assert offsets_wm == [(1, 1, 2)]
 
 
 @pytest.mark.parametrize("shape", [(33, 17), (64, 32)])

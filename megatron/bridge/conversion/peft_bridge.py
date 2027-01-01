@@ -30,6 +30,7 @@ from string import digits
 from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Tuple, TypeVar, Union
 
 import torch
+from torch.nn import ModuleDict
 
 from megatron.bridge.conversion.gtp import _gather_gtp_weight
 from megatron.bridge.conversion.param_mapping import (
@@ -50,7 +51,6 @@ from megatron.bridge.conversion.utils import (
 from megatron.core import parallel_state
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.peft.adapters import LinearAdapter
-from megatron.core.transformer.peft.lora import ModuleDict
 from megatron.core.transformer.peft.merge import LoRAMerge
 from megatron.core.transformer.peft.utils import (
     get_adapter_attributes_from_linear,

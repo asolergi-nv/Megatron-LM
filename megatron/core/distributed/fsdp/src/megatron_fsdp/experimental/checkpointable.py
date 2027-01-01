@@ -47,7 +47,6 @@ __all__ = [
     "copy_checkpoint_coordinates",
     "require_checkpointable_tensor",
     "set_checkpoint_coordinates",
-    "split_checkpointable_tensor",
 ]
 
 
@@ -101,61 +100,3 @@ def copy_checkpoint_coordinates(src: torch.Tensor, dst: torch.Tensor) -> None:
     dst.global_offsets = src.global_offsets
     dst.local_offsets = src.local_offsets
     dst.local_sizes = src.local_sizes
-
-
-def split_checkpointable_tensor(
-    tensor: torch.Tensor, split_sizes: Sequence[int]
-) -> list[torch.Tensor]:
-    """Split a checkpointable shard by rows into storage-sharing views, one per logical section.
-
-    This exists only for checkpoint compatibility. Megatron-FSDP v2 itself could save a fused
-    parameter whole: its coordinates already describe it. But the ``fsdp_dtensor`` checkpoint
-    format, shared with Megatron-FSDP v1, stores fused parameters as their logical parts, so
-    that a checkpoint loads at a different tensor-parallel size. For example:
-
-    - SwiGLU's ``linear_fc1.weight`` is saved as ``linear_fc1.weight_w`` and
-      ``linear_fc1.weight_v``.
-    - Gated DeltaNet's ``in_proj.weight`` is saved as its query, key, value, gate, beta and
-      alpha projections.
-
-    Splitting the same way lets a v2 run load a v1 checkpoint and vice versa.
-
-    Each view is placed in its own section's coordinates. Take a ``(16, 4)`` ``linear_fc1``
-    whose rows 0-7 are ``w`` and rows 8-15 are ``v``, and a rank holding rows 6-10:
-
-    - the ``w`` view is the shard's rows 0-1, with global shape ``(8, 4)`` and offset ``(6, 0)``;
-    - the ``v`` view is the shard's rows 2-4, with global shape ``(8, 4)`` and offset ``(0, 0)``.
-
-    A section the shard does not reach gets an empty view. The views alias the shard, so a
-    checkpoint load writes straight into the fused parameter.
-
-    Sections are always rows: Megatron-FSDP v2 shards rows, and every fused parameter it
-    splits is fused along dim 0.
-
-    Args:
-        tensor: A shard annotated by :func:`set_checkpoint_coordinates`.
-        split_sizes: Section sizes in rows of the logical tensor. They must sum to its rows.
-
-    Returns:
-        One annotated view per section, in order.
-    """
-    shape = tensor.global_shape
-    if sum(split_sizes) != shape[0]:
-        raise ValueError(f"Split sizes {split_sizes} do not cover the {shape[0]} rows of {shape}.")
-
-    shard_start = tensor.global_offsets[0][0]
-    shard_end = shard_start + tensor.size(0)
-    sections = []
-    section_start = 0
-    for size in split_sizes:
-        section_end = section_start + size
-        start = max(shard_start, section_start)
-        stop = max(start, min(shard_end, section_end))
-        view = tensor[start - shard_start : stop - shard_start]
-        # A shard past this section leaves an empty view; keep its offset inside the section.
-        set_checkpoint_coordinates(
-            view, (size, *shape[1:]), min(start, section_end) - section_start
-        )
-        sections.append(view)
-        section_start = section_end
-    return sections

@@ -17,8 +17,9 @@ from dataclasses import astuple, dataclass
 
 import pytest
 import torch
+from torch.distributed import checkpoint as dcp
 
-from megatron.core import dist_checkpointing, parallel_state
+from megatron.core import parallel_state
 from megatron.core.activations import squared_relu
 from megatron.core.fp8_utils import get_fp8_context
 from megatron.core.inference import utils as inference_utils
@@ -49,7 +50,7 @@ from megatron.core.transformer.experimental_attention_variant.dsa_layer_specs im
 )
 from megatron.core.transformer.moe.token_dispatcher_inference import NVLSAllGatherVDispatcher
 from megatron.core.transformer.transformer_config import TransformerConfig
-from tests.unit_tests.dist_checkpointing import TempNamedDir
+from tests.unit_tests.dist_checkpointing import TempNamedDir, model_tensors
 from tests.unit_tests.test_utilities import Utils
 
 VOCAB_SIZE = 1024
@@ -416,11 +417,9 @@ def test_parallel_layout_matches_one_rank(tmp_path_dist_ckpt, dsa_backend, cuda_
             if parallel == layout:
                 # One KV group, replicated on TP ranks; the indexer is duplicated on them.
                 assert model.decoder.layers[0].self_attention.num_query_groups_per_partition == 1
-                model.load_state_dict(
-                    dist_checkpointing.load(model.sharded_state_dict(), checkpoint)
-                )
+                dcp.load(model_tensors([model]), checkpoint_id=checkpoint)
             else:
-                dist_checkpointing.save(model.sharded_state_dict(), checkpoint)
+                dcp.save(model_tensors([model]), checkpoint_id=checkpoint)
             served[parallel] = _serve(model, config, prompts, dsa_backend, cuda_graphs, parallel)
             del model
     Utils.destroy_model_parallel()
@@ -648,12 +647,10 @@ def test_training_tp_sp_matches_tp1(tmp_path_dist_ckpt):
             )
             model = _model(cfg).train()
             if tp == 1:
-                dist_checkpointing.save(model.sharded_state_dict(), checkpoint)
+                dcp.save(model_tensors([model]), checkpoint_id=checkpoint)
             else:
                 assert model.decoder.layers[0].self_attention.num_query_groups_per_partition == 1
-                model.load_state_dict(
-                    dist_checkpointing.load(model.sharded_state_dict(), checkpoint)
-                )
+                dcp.load(model_tensors([model]), checkpoint_id=checkpoint)
             logits = model(
                 input_ids=tokens,
                 position_ids=positions,

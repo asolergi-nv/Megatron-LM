@@ -3,7 +3,7 @@
 
 The identifier tuple is the fingerprint used by
 :meth:`MegatronOptimizer._filter_and_reorder_param_groups` and
-:meth:`DistributedOptimizer.load_state_dict` to match saved param_groups onto
+the native Adam state reader to match saved param_groups onto
 the current optimizer's param_groups during checkpoint resume. It MUST cover
 every per-group field that influences scheduler or optimizer behavior;
 otherwise two groups distinguishable only by, say, ``max_lr`` collide in the
@@ -16,6 +16,8 @@ keys that aren't present on every group (e.g. ``start_wd``/``end_wd``/
 ``optimizer`` from :class:`ParamGroupOverride` are only set on groups that
 explicitly override them).
 """
+
+import pytest
 
 from megatron.core.optimizer.optimizer import MegatronOptimizer, param_group_identifier_keys
 from megatron.core.optimizer_param_scheduler import ParamGroupOverride
@@ -258,14 +260,7 @@ def test_filter_reorder_distinguishes_by_optional_override_key():
     assert "start_wd" not in reordered[1]
 
 
-def test_filter_reorder_handles_nemo_pre_prefix():
-    """NeMo renames ``lr_mult``/``wd_mult`` to ``pre_lr_mult``/``pre_wd_mult``.
-    The matcher's per-key fallback must look up ``pre_<key>`` if ``<key>`` is
-    missing — this preserves NeMo-saved checkpoint compatibility.
-    """
-    common = dict(is_expert_parallel=False, is_decoupled_lr=False, max_lr=1e-3, min_lr=1e-4)
-    # Current uses standard names, saved uses NeMo's pre_-prefixed names.
-    current = [_make_pg(**common, wd_mult=1.0, lr_mult=1.0)]
-    saved = [_make_pg(**common, pre_wd_mult=1.0, pre_lr_mult=1.0, _tag="from_nemo")]
-    reordered = MegatronOptimizer._filter_and_reorder_param_groups(current, saved)
-    assert reordered[0]["_tag"] == "from_nemo"
+def test_reject_duplicate_group_identifier():
+    group = _make_pg(wd_mult=1.0, lr_mult=1.0)
+    with pytest.raises(ValueError, match="Duplicate optimizer group"):
+        MegatronOptimizer._filter_and_reorder_param_groups([group], [group, group.copy()])

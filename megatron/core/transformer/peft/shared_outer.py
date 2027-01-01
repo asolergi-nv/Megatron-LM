@@ -19,21 +19,16 @@
 """Grouped expert LoRA with a shared outer and per-expert inner projection."""
 
 from dataclasses import replace
-from typing import Callable, Dict, Optional, Tuple
+from typing import Callable, Optional, Tuple
 
 import torch
 from torch import nn
 
 from megatron.core import ModelParallelConfig
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict, ShardedTensor
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
 
 from .adapters import ParallelLinearAdapter
-from .checkpoint_utils import (
-    _apply_grouped_expert_swiglu_sharded_factory,
-    _make_grouped_expert_sharded_tensor,
-)
 from .utils import (
     _broadcast_shared_expert_weights,
     _require_process_groups,
@@ -103,22 +98,6 @@ class PackedPerExpertLinear(nn.Module):
         out = torch._grouped_mm(x, self.weight.transpose(1, 2), offs=offs)
         return out, None
 
-    def sharded_state_dict(
-        self, prefix: str = "", sharded_offsets: Tuple = (), metadata: Optional[Dict] = None
-    ) -> ShardedStateDict:
-        """Shard the packed 3D weight along dim 0 (experts) across EP ranks."""
-        key = f"{prefix}weight"
-        return {
-            key: _make_grouped_expert_sharded_tensor(
-                self.weight,
-                key,
-                tp_axis=None,
-                sharded_offsets=sharded_offsets,
-                pg_collection=self.pg_collection,
-            )
-        }
-
-
 class SharedOuterGroupedExpertAdapter(nn.Module):
     """LoRA adapter for grouped expert MLP with shared-outer semantics.
 
@@ -141,7 +120,6 @@ class SharedOuterGroupedExpertAdapter(nn.Module):
     the packed side does not shard its matrix dimensions.
 
     Differs from ``ParallelLinearAdapter`` in ``__init__`` and ``forward``;
-    ``sharded_state_dict`` is specialized for the packed 3D per-expert side.
     """
 
     def __init__(
@@ -296,44 +274,3 @@ class SharedOuterGroupedExpertAdapter(nn.Module):
             x = self.dropout(x)
 
         return x
-
-    def sharded_state_dict(
-        self, prefix: str = "", sharded_offsets: Tuple = (), metadata: Optional[Dict] = None
-    ) -> ShardedStateDict:
-        """Create sharded state dictionary for mixed shared/per-expert adapter weights."""
-
-        # A single shared matrix is replicated across EP x expert-DP, not sharded
-        # along the expert axis. Use both ranks so exactly one replica is saved.
-        shared_name = "linear_in" if self._is_fc1 else "linear_out"
-        per_expert_name = "linear_out" if self._is_fc1 else "linear_in"
-        shared_weight = getattr(self, shared_name).weight
-        key = f"{prefix}{shared_name}.weight"
-        shared_sd = {
-            key: ShardedTensor.from_rank_offsets(
-                key,
-                shared_weight,
-                *sharded_offsets,
-                replica_id=(
-                    0,
-                    0,
-                    self.ep_group.rank() * self.expert_dp_group.size()
-                    + self.expert_dp_group.rank(),
-                ),
-                prepend_axis_num=len(sharded_offsets),
-            )
-        }
-        expert_sd = getattr(self, per_expert_name).sharded_state_dict(
-            f"{prefix}{per_expert_name}.", sharded_offsets, metadata
-        )
-
-        if self._is_fc1 and getattr(self.config, "gated_linear_unit", False):
-            singleton_local_shards = (metadata or {}).get("singleton_local_shards", False)
-            linear_out_key = f"{prefix}linear_out.weight"
-            expert_sd[linear_out_key] = _apply_grouped_expert_swiglu_sharded_factory(
-                expert_sd[linear_out_key], sharded_offsets, singleton_local_shards
-            )
-
-        sharded_state_dict = {}
-        sharded_state_dict.update(shared_sd)
-        sharded_state_dict.update(expert_sd)
-        return sharded_state_dict

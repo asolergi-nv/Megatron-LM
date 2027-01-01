@@ -68,12 +68,10 @@ from megatron.core.utils import (
     unwrap_model,
 )
 from megatron.training.argument_utils import (
-    gpt_config_from_args,
     hybrid_config_from_args,
     pretrain_cfg_container_from_args,
 )
 from megatron.training.arguments import core_transformer_config_from_args, parse_args, validate_args
-from megatron.training.checkpointing import load_checkpoint, save_checkpoint
 from megatron.training.global_vars import (
     destroy_global_vars,
     get_args,
@@ -83,8 +81,7 @@ from megatron.training.global_vars import (
     set_run_config,
 )
 from megatron.training.training import get_model, setup_model_and_optimizer
-from tests.unit_tests.dist_checkpointing import TempNamedDir
-from tests.unit_tests.test_utilities import Utils, sync_checkpoint_config
+from tests.unit_tests.test_utilities import Utils
 
 if HAVE_TE:
     from megatron.core.extensions.transformer_engine import TEColumnParallelGroupedLinear
@@ -2794,7 +2791,6 @@ class TestMultiTokenPrediction:
         args.num_experts = 8
         args.moe_token_dispatcher_type = "alltoall"
         args.train_iters = 1
-        args.ckpt_format = 'torch_dist'
         args.moe_router_topk = 2
         args.moe_router_pre_softmax = False
         args.lr = 3e-5
@@ -2908,144 +2904,6 @@ class TestMultiTokenPrediction:
             'packed_seq_params': packed_seq_params,
         }
         return batch
-
-    @pytest.mark.skipif(
-        not HAVE_TE or not is_te_min_version("2.1.0"),
-        reason="grouped_gemm requires TransformerEngine >= 2.1.0",
-    )
-    @pytest.mark.parametrize(("tp", "cp"), [(1, 1), (1, 2), (2, 1), (2, 2)])
-    def test_sharded_state_dict(self, tp, cp):
-        """Test MTP with different tensor parallel sizes."""
-        args = self.create_test_args(tp, cp, self.seq_length, self.micro_batch_size)
-        set_args(args)
-        torch.manual_seed(_SEED)
-        Utils.initialize_model_parallel(tensor_model_parallel_size=tp, context_parallel_size=cp)
-
-        model_parallel_cuda_manual_seed(_SEED)
-        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-        model_cfg = gpt_config_from_args(args)
-        builder_cls = model_cfg.get_builder_cls()
-        builder = builder_cls(model_cfg)
-        gpt_model = builder.build_distributed_models(
-            pg_collection=pg_collection, wrap_with_ddp=False
-        )
-        sharded_state_dict = gpt_model[0].sharded_state_dict()
-        for i in range(args.mtp_num_layers):
-            assert f"mtp.layers.{i}.enorm.weight" in sharded_state_dict.keys()
-            assert f"mtp.layers.{i}.hnorm.weight" in sharded_state_dict.keys()
-            assert f"mtp.layers.{i}.eh_proj.weight" in sharded_state_dict.keys()
-
-    @pytest.mark.flaky_in_dev
-    @pytest.mark.skipif(
-        not HAVE_TE or not is_te_min_version("2.1.0"),
-        reason="grouped_gemm requires TransformerEngine >= 2.1.0",
-    )
-    @pytest.mark.parametrize("full_recompute", [False, True])
-    @pytest.mark.parametrize(
-        ("tp", "cp"), [(1, 1), (1, 2), (1, 4), (2, 1), (2, 2), (2, 4), (4, 1), (4, 2)]
-    )
-    def test_forward_backward(self, tmp_path_dist_ckpt, tp, cp, full_recompute):
-        """Test MTP forward and backward with gptmodel."""
-        tp_ref = 1
-        cp_ref = 1
-        args = self.create_test_args(tp_ref, cp_ref, self.seq_length, self.micro_batch_size)
-        set_args(args)
-        torch.manual_seed(_SEED)
-        Utils.initialize_model_parallel(
-            tensor_model_parallel_size=tp_ref, context_parallel_size=cp_ref
-        )
-        batch = self.get_batch(self.seq_length, self.micro_batch_size)
-        tokens, labels, loss_mask, attention_mask, position_ids = batch.values()
-        gpt_model_ref, optimizer, opt_param_scheduler = setup_model_and_optimizer(
-            ModelType.encoder_or_decoder, self.model_provider
-        )
-        output_ref = gpt_model_ref[0].forward(
-            input_ids=tokens,
-            position_ids=position_ids,
-            attention_mask=attention_mask,
-            labels=labels,
-            loss_mask=loss_mask,
-        )
-        tracker = MTPLossLoggingHelper.tracker
-        mtp_loss_ref = None
-        assert "loss_values" in tracker
-        mtp_loss_ref = tracker['loss_values'].clone()
-        MTPLossLoggingHelper.clean_metrics_in_tracker()
-
-        iteration = 123
-        num_floating_point_operations_so_far = 456
-
-        def set_ckpt_path(ckpt_path):
-            args.save = ckpt_path
-            args.load = ckpt_path
-
-        with TempNamedDir(
-            tmp_path_dist_ckpt / 'test_mtp_model_reconfiguration_model_A'
-        ) as ckpt_dir_A:
-            set_ckpt_path(ckpt_dir_A)
-            sync_checkpoint_config(get_args())
-            save_checkpoint(
-                iteration,
-                gpt_model_ref,
-                optimizer,
-                opt_param_scheduler,
-                num_floating_point_operations_so_far,
-            )
-
-            expected_ckpt_path = args.save / "iter_0000123" / ".metadata"
-            assert os.path.exists(expected_ckpt_path)
-
-            # Test with different TP/CP configuration
-            Utils.destroy_model_parallel()
-            args = self.create_test_args(
-                tp, cp, self.seq_length, self.micro_batch_size, full_recompute=full_recompute
-            )
-            set_args(args)
-            set_ckpt_path(ckpt_dir_A)
-            torch.manual_seed(_SEED)
-            Utils.initialize_model_parallel(tensor_model_parallel_size=tp, context_parallel_size=cp)
-            gpt_model, optimizer, opt_param_scheduler = setup_model_and_optimizer(
-                ModelType.encoder_or_decoder, self.model_provider
-            )
-            sync_checkpoint_config(args)
-            load_checkpoint(
-                gpt_model, optimizer, opt_param_scheduler, strict=False, restore_training_state=True
-            )
-            batch["output_ref"] = output_ref
-            # Get batch for current CP rank (handles CP tensor splitting)
-            batch = get_batch_on_this_cp_rank(
-                batch, dynamic_cp=False, cp_group=get_context_parallel_group()
-            )
-            tokens, labels, loss_mask, attention_mask, position_ids, output_ref = batch.values()
-            output = gpt_model[0].forward(
-                input_ids=tokens,
-                position_ids=position_ids,
-                attention_mask=attention_mask,
-                labels=labels,
-                loss_mask=loss_mask,
-            )
-            tracker = MTPLossLoggingHelper.tracker
-            assert "loss_values" in tracker
-            mtp_loss = tracker['loss_values'].clone()
-            # Average MTP loss across CP ranks for comparison with reference
-            pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=['cp'])
-            torch.distributed.all_reduce(
-                mtp_loss, group=pg_collection.cp, op=torch.distributed.ReduceOp.AVG
-            )
-            MTPLossLoggingHelper.clean_metrics_in_tracker()
-            assert torch.allclose(output_ref, output, rtol=1e-03, atol=1e-03)
-            assert torch.allclose(mtp_loss, mtp_loss_ref, rtol=1e-02, atol=1e-02)
-
-            # Check output shapes - sequence length is divided by CP size
-            assert output.shape[0] == self.micro_batch_size
-            assert output.shape[1] == self.seq_length / cp
-
-            # Verify gradients
-            loss = output.mean()
-            loss.backward()
-            # for param in gpt_model[0].parameters():
-            for name, param in gpt_model[0].named_parameters():
-                assert param.main_grad is not None
 
     @pytest.mark.skipif(
         not HAVE_TE or not is_te_min_version("2.1.0"),
@@ -4724,7 +4582,6 @@ class TestMultiTokenPredictionHybrid:
         args.context_parallel_size = cp
         args.position_embedding_type = 'rope'
         args.train_iters = 1
-        args.ckpt_format = 'torch_dist'
         args.lr = 3e-5
         args.attention_dropout = 0.0
         args.hidden_dropout = 0.0
@@ -5134,146 +4991,6 @@ class TestMultiTokenPredictionHybrid:
         assert call_counts.pop("decoder_input") is None
         assert call_counts.pop("mtp_input_mask") is None
         assert call_counts == {"mtp": 0, "mtp_loss": 0, "main_loss": 0}
-
-    @pytest.mark.skipif(not HAVE_TE, reason="transformer_engine not available")
-    @pytest.mark.parametrize(("tp", "cp"), [(1, 1), (2, 1)])
-    def test_sharded_state_dict_mamba(self, tp, cp):
-        """Test MTP with Mamba hybrid model - sharded state dict."""
-        args = self.create_test_args(tp, cp, self.seq_length, self.micro_batch_size)
-        set_args(args)
-        torch.manual_seed(_SEED)
-        Utils.initialize_model_parallel(tensor_model_parallel_size=tp, context_parallel_size=cp)
-
-        model_parallel_cuda_manual_seed(_SEED)
-        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-        model_cfg = hybrid_config_from_args(args)
-        builder_cls = model_cfg.get_builder_cls()
-        builder = builder_cls(model_cfg)
-        mamba_model = builder.build_distributed_models(
-            pg_collection=pg_collection, wrap_with_ddp=False
-        )
-        sharded_state_dict = mamba_model[0].sharded_state_dict()
-
-        # Verify MTP layers are in the state dict
-        for i in range(args.mtp_num_layers):
-            assert f"mtp.layers.{i}.enorm.weight" in sharded_state_dict.keys()
-            assert f"mtp.layers.{i}.hnorm.weight" in sharded_state_dict.keys()
-            assert f"mtp.layers.{i}.eh_proj.weight" in sharded_state_dict.keys()
-
-    @pytest.mark.skipif(not HAVE_TE, reason="transformer_engine not available")
-    @pytest.mark.parametrize(("tp", "cp"), [(1, 1), (2, 1)])
-    def test_forward_backward_mamba(self, tmp_path_dist_ckpt, tp, cp):
-        """Test MTP forward and backward with Mamba hybrid model."""
-        tp_ref = 1
-        cp_ref = 1
-        args = self.create_test_args(tp_ref, cp_ref, self.seq_length, self.micro_batch_size)
-        set_args(args)
-        torch.manual_seed(_SEED)
-        Utils.initialize_model_parallel(
-            tensor_model_parallel_size=tp_ref, context_parallel_size=cp_ref
-        )
-        batch = self.get_batch(self.seq_length, self.micro_batch_size)
-        tokens, labels, loss_mask, attention_mask, position_ids = batch.values()
-
-        model_parallel_cuda_manual_seed(_SEED)
-        cfg_container = Utils.pretrain_config_from_global_args(args, "hybrid")
-        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-        mamba_model_ref, optimizer, opt_param_scheduler = setup_model_and_optimizer(
-            ModelType.encoder_or_decoder,
-            self.model_provider,
-            cfg_container=cfg_container,
-            pg_collection=pg_collection,
-        )
-
-        output_ref = mamba_model_ref[0].forward(
-            input_ids=tokens,
-            position_ids=position_ids,
-            attention_mask=attention_mask,
-            labels=labels,
-            loss_mask=loss_mask,
-        )
-        tracker = MTPLossLoggingHelper.tracker
-        mtp_loss_ref = None
-        assert "loss_values" in tracker
-        mtp_loss_ref = tracker['loss_values'].clone()
-        MTPLossLoggingHelper.clean_metrics_in_tracker()
-
-        iteration = 123
-        num_floating_point_operations_so_far = 456
-
-        def set_ckpt_path(ckpt_path):
-            args.save = ckpt_path
-            args.load = ckpt_path
-
-        with TempNamedDir(tmp_path_dist_ckpt / 'test_mtp_mamba_model_reconfiguration') as ckpt_dir:
-            set_ckpt_path(ckpt_dir)
-            sync_checkpoint_config(get_args())
-            save_checkpoint(
-                iteration,
-                mamba_model_ref,
-                optimizer,
-                opt_param_scheduler,
-                num_floating_point_operations_so_far,
-            )
-
-            expected_ckpt_path = args.save / "iter_0000123" / ".metadata"
-            assert os.path.exists(expected_ckpt_path)
-
-            Utils.destroy_model_parallel()
-            args = self.create_test_args(tp, cp, self.seq_length, self.micro_batch_size)
-            set_args(args)
-            set_ckpt_path(ckpt_dir)
-            torch.manual_seed(_SEED)
-            Utils.initialize_model_parallel(tensor_model_parallel_size=tp, context_parallel_size=cp)
-
-            model_parallel_cuda_manual_seed(_SEED)
-            cfg_container = Utils.pretrain_config_from_global_args(args, "hybrid")
-            pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-            mamba_model, optimizer, opt_param_scheduler = setup_model_and_optimizer(
-                ModelType.encoder_or_decoder,
-                self.model_provider,
-                cfg_container=cfg_container,
-                pg_collection=pg_collection,
-            )
-            sync_checkpoint_config(args)
-            load_checkpoint(
-                mamba_model,
-                optimizer,
-                opt_param_scheduler,
-                strict=False,
-                restore_training_state=True,
-            )
-
-            batch["output_ref"] = output_ref
-            batch = get_batch_on_this_cp_rank(
-                batch, dynamic_cp=False, cp_group=get_context_parallel_group()
-            )
-            tokens, labels, loss_mask, attention_mask, position_ids, output_ref = batch.values()
-            output = mamba_model[0].forward(
-                input_ids=tokens,
-                position_ids=position_ids,
-                attention_mask=attention_mask,
-                labels=labels,
-                loss_mask=loss_mask,
-            )
-            tracker = MTPLossLoggingHelper.tracker
-            assert "loss_values" in tracker
-            mtp_loss = tracker['loss_values'].clone()
-            pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=['cp'])
-            torch.distributed.all_reduce(
-                mtp_loss, group=pg_collection.cp, op=torch.distributed.ReduceOp.AVG
-            )
-            MTPLossLoggingHelper.clean_metrics_in_tracker()
-            assert torch.allclose(output_ref, output, rtol=1e-03, atol=1e-03)
-            assert torch.allclose(mtp_loss, mtp_loss_ref, rtol=1e-02, atol=1e-02)
-
-            assert output.shape[0] == self.micro_batch_size
-            assert output.shape[1] == self.seq_length / cp
-
-            loss = output.mean()
-            loss.backward()
-            for name, param in mamba_model[0].named_parameters():
-                assert param.main_grad is not None
 
     @pytest.mark.skipif(not HAVE_TE, reason="transformer_engine not available")
     def test_attention_mask_validation_mamba(self):

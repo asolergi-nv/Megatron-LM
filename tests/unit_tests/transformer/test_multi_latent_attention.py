@@ -2287,29 +2287,6 @@ class TestFusedMLALoadFromStateDict:
         expected_fused = torch.cat([q_w, kv_w], dim=0)
         torch.testing.assert_close(fused.linear_qkv_down_proj.weight.data, expected_fused)
 
-    def test_sharded_state_dict_splits_back(self):
-        if not is_te_min_version("1.10.0"):
-            pytest.skip("Requires TE >= 1.10.0")
-
-        fused = FusedMLASelfAttention(
-            self.transformer_config,
-            get_fused_mla_submodules(),
-            layer_number=1,
-            attn_mask_type=AttnMaskType.causal,
-            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
-        )
-
-        sharded_sd = fused.sharded_state_dict(prefix="")
-        assert any(
-            'linear_q_down_proj.weight' in k for k in sharded_sd
-        ), f"Expected linear_q_down_proj.weight in sharded state dict, got keys: {list(sharded_sd.keys())}"
-        assert any(
-            'linear_kv_down_proj.weight' in k for k in sharded_sd
-        ), f"Expected linear_kv_down_proj.weight in sharded state dict, got keys: {list(sharded_sd.keys())}"
-        assert not any(
-            'linear_qkv_down_proj.weight' in k for k in sharded_sd
-        ), f"Unexpected linear_qkv_down_proj.weight in sharded state dict"
-
     def test_set_for_recompute_input_layernorm_uses_fused_down_proj(self, monkeypatch):
         if not is_te_min_version("1.10.0"):
             pytest.skip("Requires TE >= 1.10.0")
@@ -2334,26 +2311,6 @@ class TestFusedMLALoadFromStateDict:
         fused.set_for_recompute_input_layernorm()
 
         assert seen == [fused.linear_qkv_down_proj]
-
-    def test_sharded_state_dict_preserves_fused_layernorm_keys(self):
-        if not is_te_min_version("1.10.0"):
-            pytest.skip("Requires TE >= 1.10.0")
-
-        fused = FusedMLASelfAttention(
-            self.transformer_config,
-            get_fused_mla_submodules(),
-            layer_number=1,
-            attn_mask_type=AttnMaskType.causal,
-            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
-        )
-
-        sharded_sd = fused.sharded_state_dict(prefix="")
-        layernorm_keys = [k for k in sharded_sd if k.startswith("linear_qkv_down_proj.layer_norm_")]
-        if not layernorm_keys:
-            pytest.skip("Fused test backend did not expose linear_qkv_down_proj layernorm keys")
-
-        fused_keys = [k for k in sharded_sd if k.startswith("linear_qkv_down_proj.")]
-        assert all(k.startswith("linear_qkv_down_proj.layer_norm_") for k in fused_keys)
 
     def test_synthetic_state_dict_hooks_fuse_legacy_down_proj_weights(self):
         if not is_te_min_version("1.10.0"):

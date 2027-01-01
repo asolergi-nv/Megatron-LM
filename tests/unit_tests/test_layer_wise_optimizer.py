@@ -219,7 +219,6 @@ def _create(
         ),
         [model],
         pg_collection=pg_collection,
-        use_gloo_process_groups=False,
     )
     return model, optimizer, pg_collection
 
@@ -377,7 +376,6 @@ class TestLayerWiseOptimizer:
                     optimizer_config,
                     [model],
                     pg_collection=pg_collection,
-                    use_gloo_process_groups=use_gloo_process_groups,
                 )
             return
 
@@ -385,7 +383,6 @@ class TestLayerWiseOptimizer:
             optimizer_config,
             [model],
             pg_collection=pg_collection,
-            use_gloo_process_groups=use_gloo_process_groups,
         )
 
         dense_optimizer, expert_optimizer = [
@@ -412,44 +409,6 @@ class TestLayerWiseOptimizer:
         torch.testing.assert_close(
             optimizer.get_grad_norm(), reference_optimizer.get_grad_norm(), rtol=1e-5, atol=1e-5
         )
-
-    def test_sharded_state_dict(self):
-        """Test LayerWiseDistributedOptimizer sharded_state_dict method."""
-        model, optimizer, _ = _create()
-
-        for param in model.parameters():
-            param.grad = torch.randn_like(param)
-        optimizer.step()
-
-        # Test sharded_state_dict, with the sibling DistOpt in its default checkpoint format.
-        sharded_state_dict = optimizer.sharded_state_dict(
-            model.sharded_state_dict(), metadata={'distrib_optim_sharding_type': 'dp_reshardable'}
-        )
-
-        # The chain (muon + adam) has integer top-level keys, each sub-dict an 'optimizer' key.
-        assert sharded_state_dict is not None, "Sharded state dict should not be None"
-        if isinstance(sharded_state_dict, dict) and all(
-            isinstance(k, int) for k in sharded_state_dict.keys()
-        ):
-            for idx, sub_dict in sharded_state_dict.items():
-                assert 'optimizer' in sub_dict, f"Sub-dict {idx} should contain 'optimizer' key"
-        else:
-            assert (
-                'optimizer' in sharded_state_dict
-            ), "Sharded state dict should contain 'optimizer' key"
-
-        # Verify that replica_id is set correctly (should be 0 for DP dimension)
-        from megatron.core.dist_checkpointing import ShardedTensor
-        from megatron.core.dist_checkpointing.dict_utils import nested_values
-
-        for sh_base in nested_values(sharded_state_dict):
-            if isinstance(sh_base, ShardedTensor):
-                assert (
-                    len(sh_base.replica_id) == 3
-                ), f'Expected replica_id format (PP, TP, DP), got: {sh_base.replica_id}'
-                assert (
-                    sh_base.replica_id[2] == 0
-                ), f'Expected DP replica_id to be 0 for layer-wise optimizer, got: {sh_base.replica_id[2]}'
 
     def test_multiple_optimizers(self):
         """LayerWise over two base optimizers built directly, without DDP-wrapped chunks."""

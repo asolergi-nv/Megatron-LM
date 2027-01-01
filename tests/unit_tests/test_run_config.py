@@ -13,7 +13,6 @@ import yaml
 from megatron.training.config.instantiate_utils import InstantiationException
 from megatron.training.utils.checkpoint_utils import (
     CONFIG_FILE,
-    apply_run_config_backward_compat,
     get_checkpoint_run_config_filename,
     read_run_config,
 )
@@ -147,7 +146,7 @@ class TestReadRunConfigNonDistributed:
             return config_dict
 
         with mock.patch(
-            "megatron.training.utils.checkpoint_utils.apply_run_config_backward_compat",
+            "megatron.training.utils.checkpoint_utils.sanitize_dataclass_config",
             side_effect=_record,
         ):
             read_run_config(str(run_config_path))
@@ -286,7 +285,7 @@ class TestReadRunConfigTargetValidation:
         with (
             mock.patch("torch.distributed.is_initialized", return_value=False),
             mock.patch(
-                "megatron.training.utils.checkpoint_utils.apply_run_config_backward_compat"
+                "megatron.training.utils.checkpoint_utils.sanitize_dataclass_config"
             ) as compat,
         ):
             with pytest.raises(InstantiationException, match=r"model\.layers\[0\]"):
@@ -343,22 +342,6 @@ class TestReadRunConfigTargetValidation:
         with mock.patch("torch.distributed.is_initialized", return_value=False):
             with pytest.raises(InstantiationException, match="model.removed"):
                 read_run_config(path)
-
-
-class TestApplyRunConfigBackwardCompat:
-    """``apply_run_config_backward_compat`` delegates to sanitize_dataclass_config."""
-
-    def test_delegates_to_sanitize_dataclass_config(self):
-        config_dict = {"_target_": "some.Config", "a": 1}
-
-        with mock.patch(
-            "megatron.training.utils.checkpoint_utils.sanitize_dataclass_config",
-            return_value={"sanitized": True},
-        ) as mock_sanitize:
-            result = apply_run_config_backward_compat(config_dict)
-
-        mock_sanitize.assert_called_once_with(config_dict)
-        assert result == {"sanitized": True}
 
 
 def test_optional_package_metadata_in_fresh_process(tmp_path):

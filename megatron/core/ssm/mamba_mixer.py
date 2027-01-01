@@ -8,14 +8,13 @@
 import inspect
 import logging
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from megatron.core import parallel_state
 from megatron.core.fp8_utils import is_wrapped_for_fp8_inference
 from megatron.core.inference.contexts import BaseInferenceContext, DynamicInferenceContext
 from megatron.core.inference.contexts.attention_context.triton.tensor_ops import (
@@ -41,24 +40,18 @@ from megatron.core.ssm.ops.mamba2.mamba_ssm import selective_state_update
 from megatron.core.ssm.ops.mamba2.mamba_ssm_replay import selective_state_update_replayssm_spec
 from megatron.core.ssm.packed_seq_helpers import build_packed_seq_idx, get_cu_seqlens
 from megatron.core.ssm.ssm_inference import SSMDynamicInferenceMixin
-from megatron.core.ssm.utils import _split_tensor_factory, _validate_dynamic_cp_head_geometry
+from megatron.core.ssm.utils import _validate_dynamic_cp_head_geometry
 from megatron.core.tensor_parallel import get_cuda_rng_tracker
 from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.module import MegatronModule, TwoStageAttentionLayer
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
-from megatron.core.transformer.utils import (
-    ensure_metadata_has_dp_cp_group,
-    make_sharded_tensors_for_checkpoint,
-    sharded_state_dict_default,
-)
 from megatron.core.utils import (
     deprecate_inference_params,
     is_causal_conv1d_min_version,
     is_mamba_min_version,
     log_single_rank,
-    make_tp_sharded_tensor_for_checkpoint,
 )
 
 if HAVE_GTP:
@@ -123,21 +116,6 @@ class ExtendedRMSNorm(RMSNormGated):
     """
     RMSNormGated with sharded state dict.
     """
-
-    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-        """Sharding along axis 0, bias not sharded"""
-        if not hasattr(self, 'tp_group'):
-            self.tp_group = parallel_state.get_tensor_model_parallel_group()
-        state_dict = self.state_dict(prefix="", keep_vars=True)
-        return make_sharded_tensors_for_checkpoint(
-            state_dict,
-            prefix,
-            {"weight": 0},
-            sharded_offsets,
-            tp_group=self.tp_group,
-            dp_cp_group=metadata["dp_cp_group"],
-        )
-
 
 @dataclass
 class MambaInferenceParamCache:
@@ -1802,157 +1780,6 @@ class MambaMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageAttentionLaye
                 conv_state.zero_()
                 ssm_state.zero_()
         return conv_state, ssm_state
-
-    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-        """Provide a sharded state dictionary for distributed checkpointing."""
-        # Guard for cases metadata is not provided
-        metadata = ensure_metadata_has_dp_cp_group(metadata)
-
-        sharded_state_dict = {}
-        # Parameters
-        self._save_to_state_dict(sharded_state_dict, "", keep_vars=True)
-        sharded_state_dict = make_sharded_tensors_for_checkpoint(
-            sharded_state_dict,
-            prefix,
-            tensor_parallel_layers_axis_map={
-                "A_log": 0,
-                "dt_bias": 0,
-                "D": 0,
-                "conv1d_weight": 0,
-                "conv1d_bias": 0,
-            },
-            sharded_offsets=sharded_offsets,
-            tp_group=self.tp_group,
-            dp_cp_group=metadata["dp_cp_group"],
-        )
-        # Submodules
-        for name, module in self.named_children():
-            module_sharded_sd = sharded_state_dict_default(
-                module, f"{prefix}{name}.", sharded_offsets, metadata, tp_group=self.tp_group
-            )
-            sharded_state_dict.update(module_sharded_sd)
-
-        # Keep DCP keys stable for checkpoints saved before conv params became
-        # direct MambaMixer parameters.
-        conv_checkpoint_key_map = {"conv1d_weight": "conv1d.weight", "conv1d_bias": "conv1d.bias"}
-        for param_name, checkpoint_name in conv_checkpoint_key_map.items():
-            sharded_state_dict[f"{prefix}{param_name}"].key = f"{prefix}{checkpoint_name}"
-
-        # At this point the TP sharding is correctly defined for each tensor, but some of the
-        # tensors must be additionally split into separate parts
-        in_proj_dim = (
-            self.d_inner_local_tp * 2
-            + 2 * self.ngroups_local_tp * self.d_state
-            + self.nheads_local_tp
-        )
-        # Under GTP, in_proj.weight is GTP-sliced along axis 0. The [z|x|B|C|dt] split boundaries
-        # don't line up with GTP slice boundaries, so gather the shards back to TP-local size
-        # (strip the trailing pad rows from the gathered tail) and fall through to the same
-        # split path the non-GTP run uses — saved ckpt format matches a non-GTP run.
-        in_proj_gtp_remat_size = getattr(self.in_proj.weight, "gtp_remat_size", 1)
-        if in_proj_gtp_remat_size > 1 and HAVE_GTP and is_gtp_param(self.in_proj.weight):
-            gtp_remat_group = self.in_proj.weight.group
-            # in_proj.weight was already built at the sharded size by the submodule
-            # sharded_state_dict above — and, for native-FP8 GTP, dequantized to BF16 there
-            # (make_tp_sharded_tensor_for_checkpoint). Gather those (BF16) shards back to the
-            # full TP-local size so the [z|x|B|C|dt] split below matches a non-GTP run.
-            local = sharded_state_dict[f"{prefix}in_proj.weight"].data.contiguous()
-            gathered = torch.empty(
-                (local.shape[0] * in_proj_gtp_remat_size,) + local.shape[1:],
-                dtype=local.dtype,
-                device=local.device,
-            )
-            torch.distributed.all_gather_into_tensor(gathered, local, group=gtp_remat_group)
-            if gathered.shape[0] != in_proj_dim:
-                gathered = gathered[:in_proj_dim].contiguous()
-            # Gathered weight is replicated across full dp_cp; replica_id needs only the DP slot.
-            dp_cp_rank = torch.distributed.get_rank(metadata['dp_cp_group'])
-            sharded_state_dict[f"{prefix}in_proj.weight"] = make_tp_sharded_tensor_for_checkpoint(
-                gathered,
-                f"{prefix}in_proj.weight",
-                tp_axis=0,
-                replica_id=(0, 0, dp_cp_rank),
-                prepend_offsets=sharded_offsets,
-                tp_group=self.tp_group,
-                dp_cp_group=metadata['dp_cp_group'],
-            )
-
-        assert sharded_state_dict[f"{prefix}in_proj.weight"].data.size(0) == in_proj_dim, (
-            in_proj_dim,
-            sharded_state_dict[f"{prefix}in_proj.weight"],
-        )
-
-        sharded_state_dict[f"{prefix}in_proj.weight"] = _split_tensor_factory(
-            sharded_state_dict[f"{prefix}in_proj.weight"],
-            [
-                self.d_inner_local_tp,
-                self.d_inner_local_tp,
-                self.ngroups_local_tp * self.d_state,
-                self.ngroups_local_tp * self.d_state,
-                self.nheads_local_tp,
-            ],
-            ["z", "x", "B", "C", "dt"],
-            0,
-        )
-
-        # GTP load-side inverse of the save-time all-gather (see
-        # docs/api-guide/core/generalized_tensor_parallel.md §3.3, in_proj
-        # note): the checkpoint stores the FULL TP-local in_proj.weight (pad stripped) under the
-        # 5 split keys [z|x|B|C|dt], so the default merge_fn cats them back to ``in_proj_dim``
-        # rows with no padding. To reload into the live GTP param we must mirror init
-        # (``_gtp_slice_one_param``): F.pad the merged tensor with zeros up to
-        # ``gtp_local_size * gtp_remat_size``, then slice by ``gtp_rank``. GTP_remat_size=1 has no
-        # pad/slice.
-        if in_proj_gtp_remat_size > 1 and HAVE_GTP and is_gtp_param(self.in_proj.weight):
-            factory = sharded_state_dict[f"{prefix}in_proj.weight"]
-            gtp_local_rank = torch.distributed.get_rank(self.in_proj.weight.group)
-            gtp_local_size = self.in_proj.weight.data.size(0)
-            original_merge_fn = factory.merge_fn
-
-            @torch.no_grad()
-            def _gtp_slice_after_cat(
-                sub_state_dict,
-                _orig=original_merge_fn,
-                _rank=gtp_local_rank,
-                _size=gtp_local_size,
-                _gtp_remat_size=in_proj_gtp_remat_size,
-            ):
-                full = _orig(sub_state_dict)
-                aligned_total = _size * _gtp_remat_size
-                pad_rows = aligned_total - full.shape[0]
-                if pad_rows > 0:
-                    full = torch.nn.functional.pad(full, (0, 0, 0, pad_rows))
-                start = _rank * _size
-                return full[start : start + _size].contiguous()
-
-            sharded_state_dict[f"{prefix}in_proj.weight"] = replace(
-                factory, merge_fn=_gtp_slice_after_cat
-            )
-
-        conv_dim = self.d_inner_local_tp + 2 * self.ngroups_local_tp * self.d_state
-        assert sharded_state_dict[f"{prefix}conv1d_weight"].data.size(0) == conv_dim, (
-            conv_dim,
-            sharded_state_dict[f"{prefix}conv1d_weight"],
-        )
-        assert sharded_state_dict[f"{prefix}conv1d_bias"].data.size(0) == conv_dim, (
-            conv_dim,
-            sharded_state_dict[f"{prefix}conv1d_bias"],
-        )
-
-        for conv_layer_name in ["conv1d_weight", "conv1d_bias"]:
-            sharded_state_dict[f"{prefix}{conv_layer_name}"] = _split_tensor_factory(
-                sharded_state_dict[f"{prefix}{conv_layer_name}"],
-                [
-                    self.d_inner_local_tp,
-                    self.ngroups_local_tp * self.d_state,
-                    self.ngroups_local_tp * self.d_state,
-                ],
-                ["x", "B", "C"],
-                0,
-            )
-
-        return sharded_state_dict
-
 
 def _check_mamba_sequence_packing_support(
     for_inference_not_training: bool = True,

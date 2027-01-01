@@ -13,21 +13,22 @@ import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 
 from megatron.core.checkpointing import Checkpointer, find_checkpoint
-from megatron.core.checkpointing.layout import Layout
+from megatron.core.checkpointing.layout import _regions, checkpoint_view, global_shape
+from megatron.core.tensor_parallel.layers import set_tensor_model_parallel_attributes
 
 
 @pytest.mark.parametrize("axis", [0, 1])
 def test_mid_row_dp_split(axis):
     """A rank can own a row suffix, full rows, and a row prefix."""
-    layout = Layout((5, 7), axis, rank=1, size=2)
     tensor = torch.arange(35).reshape(5, 7)
-    reference = torch.empty(layout.global_shape, dtype=tensor.dtype)
+    set_tensor_model_parallel_attributes(tensor, True, axis, 1)
+    reference = torch.empty(global_shape(tensor, 2), dtype=tensor.dtype)
     reference.chunk(2, dim=axis)[1].copy_(tensor)
     shard = tensor.flatten()[4:32]
-    saved = layout.bind(shard, 4)
+    saved = checkpoint_view(tensor, shard, 1, 2, 4)
     copies = []
     dest = torch.full_like(shard, -1)
-    target = layout.bind(dest, 4, restore=copies)
+    target = checkpoint_view(tensor, dest, 1, 2, 4, restore=copies)
     assert len(saved.global_offsets) == 3
     assert sum(map(math.prod, saved.local_sizes)) == shard.numel()
     for offsets, local, shape in zip(
@@ -45,17 +46,17 @@ def test_mid_row_dp_split(axis):
 
 
 def test_packed_gate_and_up_share_one_view():
-    layout = Layout((6, 4), 0, rank=1, size=4, blocks=2)
     param = torch.randn(6, 4)
-    value = layout.bind(param)
+    set_tensor_model_parallel_attributes(param, True, 0, 2)
+    value = checkpoint_view(param, param, 1, 4)
     assert value.global_shape == (24, 4)
     assert value.global_offsets == ((3, 0), (15, 0))
     assert value.local_offsets == ((0, 0), (3, 0))
     assert value.local_sizes == ((3, 4), (3, 4))
     assert value.data_ptr() == param.data_ptr()
     assert not hasattr(param, "global_shape")
-    assert list(layout.regions(2, 2)) == []
-    assert list(layout.regions(10, 14)) == [((5, 2), (1, 2)), ((15, 0), (1, 2))]
+    assert list(_regions(param, 1, 4, 2, 2)) == []
+    assert list(_regions(param, 1, 4, 10, 14)) == [((5, 2), (1, 2)), ((15, 0), (1, 2))]
 
 
 def test_discovery_ignores_incomplete_steps(tmp_path):
@@ -227,3 +228,42 @@ def test_rng_requires_matching_topology(tmp_path, checkpoint):
         ckpt.load(path)
     ckpt.config.load_rng = False
     ckpt.load(path)
+
+
+def test_model_only_loader(tmp_path, checkpoint):
+    from megatron.training.checkpointing import load_weights
+
+    model, ckpt = checkpoint
+    ckpt.save(tmp_path / "iter_0000017")
+    weight = model.decoder.layers[0].weight
+    saved = weight.detach().clone()
+    weight.detach().zero_()
+    model.marker.zero_()
+    load_weights(model, tmp_path, step=17, process_group=ckpt.group)
+    assert torch.equal(weight, saved)
+    assert model.marker.item() == 7
+
+
+def test_local_recovery_checks_all_ranges_before_copy(checkpoint):
+    model, ckpt = checkpoint
+    source = {k: v.clone() for k, v in ckpt.state_dict(local=True).items()}
+    manager = SimpleNamespace(load=lambda: (SimpleNamespace(state_dict=source), None))
+    weight = model.decoder.layers[0].weight
+    expected = weight.detach().clone()
+    weight.detach().zero_()
+    model.marker.zero_()
+    ckpt.progress.step = 0
+
+    key = next(k for k in source if k.endswith("decoder.layers.2.weight"))
+    saved = source[key]
+    source[key] = saved[1:]
+    with pytest.raises(ValueError, match="ownership changed"):
+        ckpt.load_local(manager)
+    assert not model.marker.item()
+    assert ckpt.progress.step == 0
+
+    source[key] = saved
+    ckpt.load_local(manager)
+    assert torch.equal(weight, expected)
+    assert model.marker.item() == 7
+    assert ckpt.progress.step == 17

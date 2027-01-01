@@ -7,9 +7,10 @@ from unittest import mock
 import pytest
 import torch
 import torch.distributed as dist
+from torch.distributed import checkpoint as dcp
 
-from megatron.core import dist_checkpointing
 from megatron.core.inference.engines.dynamic_engine import EngineState
+from tests.unit_tests.dist_checkpointing import model_tensors
 from tests.unit_tests.inference.engines import disagg_test_utils as dtu
 from tests.unit_tests.inference.engines import test_disagg_topology_pairwise as topology
 from tests.unit_tests.inference.engines import test_dynamic_engine as dynamic_tests
@@ -68,7 +69,7 @@ def test_real_moe_ep2_handoff(tmp_path):
     try:
         with dtu.real_engine(config) as source:
             model = source.controller.inference_wrapped_model.model
-            dist_checkpointing.save(model.sharded_state_dict(), checkpoint)
+            dcp.save(model_tensors([model]), checkpoint_id=checkpoint)
             topology.load_canonical_model(model, checkpoint)
             source_group = topology.gather(
                 dist.get_process_group_ranks(source.pg_collection.ep), control

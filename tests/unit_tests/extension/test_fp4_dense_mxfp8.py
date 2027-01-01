@@ -189,7 +189,7 @@ class TestReuseGradBufWithPrecisionAwareOptimizer:
 
     def _validate_run(self, optimizer_config, ddp_config):
         optimizer_config.validate_run(
-            ddp_config=ddp_config, use_torch_fsdp2=False, ckpt_format="torch_dist"
+            ddp_config=ddp_config, use_torch_fsdp2=False
         )
 
     @pytest.mark.parametrize("fp8_recipe", [None, "delayed"])

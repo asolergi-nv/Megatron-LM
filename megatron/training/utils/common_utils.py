@@ -6,7 +6,6 @@ import sys
 import warnings
 from collections import defaultdict
 from contextlib import contextmanager
-from datetime import datetime
 from typing import Optional
 
 import torch
@@ -14,7 +13,6 @@ from torch.distributed.tensor import DTensor
 
 from megatron.core._rank_utils import safe_get_rank as _safe_get_rank
 from megatron.core._slurm_utils import resolve_slurm_local_rank
-from megatron.core.dist_checkpointing.strategies.nvrx import has_nvrx_async_support
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.parameter_group import (
     get_containing_parameter_group,
 )
@@ -46,12 +44,7 @@ from megatron.core.process_groups_config import (
 )
 from megatron.core.tensor_parallel import param_is_not_tensor_parallel_duplicate
 from megatron.core.transformer.module import param_is_not_shared
-from megatron.core.utils import (
-    get_data_parallel_group_if_dtensor,
-    get_pg_rank,
-    to_local_if_dtensor,
-    unwrap_model,
-)
+from megatron.core.utils import get_pg_rank, to_local_if_dtensor, unwrap_model
 from megatron.training import get_adlr_autoresume, get_timers
 from megatron.training.global_vars import get_run_config
 
@@ -686,10 +679,6 @@ def get_blend_and_blend_per_split(args):
     )
 
 
-def update_use_dist_ckpt(args):
-    args.use_dist_ckpt = args.ckpt_format != "torch"
-
-
 def to_empty_if_meta_device(module: torch.nn.Module, *, device: torch.device, recurse=True):
     """Move tensors to device if not meta device; otherwise materialize with empty_like().
 
@@ -755,11 +744,6 @@ def has_nvrx_installed():
         return True
     except (ImportError, ModuleNotFoundError):
         return False
-
-
-def has_nvrx_checkpointing_async_support():
-    """Checks whether the installed NVRx package exposes the async checkpointing API Megatron uses."""
-    return has_nvrx_async_support()
 
 
 def get_local_rank_preinit() -> int:

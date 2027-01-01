@@ -6,13 +6,13 @@ import os
 from contextlib import contextmanager
 from copy import copy
 from dataclasses import replace
-from unittest import mock
 
 import pytest
 import torch
+from torch.distributed import checkpoint as dcp
 
 from megatron.core import parallel_state
-from megatron.core.dist_checkpointing.mapping import ShardedTensor, ShardedTensorFactory
+from megatron.core.checkpointing.layout import checkpoint_view
 from megatron.core.models.common.embeddings.rope_utils import (
     get_pos_emb_on_this_cp_rank as get_tensor_on_this_cp_rank,
 )
@@ -21,23 +21,16 @@ from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.utils import unwrap_model
 from megatron.training.arguments import parse_args
-from megatron.training.checkpointing import load_checkpoint, save_checkpoint
 from megatron.training.global_vars import set_args
 from megatron.training.training import get_model
-from tests.unit_tests.dist_checkpointing import (
-    TempNamedDir,
-    init_basic_mock_args,
-    init_checkpointing_mock_args,
-)
-from tests.unit_tests.test_utilities import Utils, sync_checkpoint_config
+from tests.unit_tests.dist_checkpointing import TempNamedDir, init_basic_mock_args, model_tensors
+from tests.unit_tests.test_utilities import Utils
 from tests.unit_tests.transformer.packed_seq_test_utils import make_test_packed_seq_params
 
 
 def parameter_gradient_shards(module, cp_group=None, tp_group=None):
     """Return canonical gradient sections, reducing CP and replicated SP gradients.
 
-    Checkpoint factories describe interleaved Q/K/V projection partitions too,
-    so TP parity does not incorrectly concatenate a whole fused projection.
     Collect all gradients before checking values to avoid rank-asymmetric exits
     while peers are still waiting in a parameter collective.
     """
@@ -67,24 +60,16 @@ def parameter_gradient_shards(module, cp_group=None, tp_group=None):
         gradients[name] = gradient
 
     result = {}
-
-    def collect(value):
-        if isinstance(value, ShardedTensor):
-            result[value.key] = (value.data.detach().clone(), value.global_offset)
-        elif isinstance(value, dict):
-            for child in value.values():
-                collect(child)
-        elif isinstance(value, (list, tuple)):
-            for child in value:
-                collect(child)
-
-    for name, value in module.sharded_state_dict().items():
+    rank, size = (tp_group.rank(), tp_group.size()) if tp_group is not None else (0, 1)
+    for name, param in parameters:
         if name not in gradients:
             continue
-        if isinstance(value, ShardedTensorFactory):
-            collect(replace(value, data=gradients[name]).build())
-        elif isinstance(value, ShardedTensor):
-            collect(replace(value, data=gradients[name], dtype=torch.float32))
+        view = checkpoint_view(param, gradients[name], rank, size)
+        for i, (offset, start, extent) in enumerate(
+            zip(view.global_offsets, view.local_offsets, view.local_sizes, strict=True)
+        ):
+            section = tuple(slice(a,a+b) for a,b in zip(start,extent))
+            result[(name,i)] = (view[section], offset)
     return result
 
 
@@ -200,14 +185,7 @@ def _test_parallel_attention_correctness(
             get_model(initialize_gpt_model, config=transformer_config, wrap_with_ddp=False)
         )
 
-        # Initialize args and save checkpoint
-        init_checkpointing_mock_args(mock_args, ckpt_dir, False)
-        mock_args.no_save_optim = True
-        mock_args.no_save_rng = True
-        mock_args.no_load_optim = True
-        mock_args.no_load_rng = True
-        sync_checkpoint_config(mock_args)
-        save_checkpoint(10, gpt_model, None, None, 0)
+        dcp.save(model_tensors(gpt_model), checkpoint_id=ckpt_dir)
 
         # Calculate baseline output
         attention = gpt_model[0].decoder.layers[0].self_attention
@@ -250,9 +228,7 @@ def _test_parallel_attention_correctness(
         gpt_model = unwrap_model(
             get_model(initialize_gpt_model, config=transformer_config, wrap_with_ddp=False)
         )
-        with mock.patch('megatron.training.checkpointing.check_checkpoint_args'):
-            sync_checkpoint_config(mock_args)
-            load_checkpoint(gpt_model, None, None)
+        dcp.load(model_tensors(gpt_model), checkpoint_id=ckpt_dir)
 
         # Function to get tensor on this tp and cp rank
         cp_group = (

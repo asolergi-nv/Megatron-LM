@@ -17,11 +17,11 @@ from transformers import AutoModel
 from examples.multimodal.model import model_provider
 from examples.multimodal.multimodal_args import add_multimodal_extra_args
 from megatron.training import get_model
-from megatron.training.arguments import parse_and_validate_args
-from megatron.training.checkpointing import load_checkpoint
-from megatron.training.global_vars import set_run_config
-from megatron.training.initialize import initialize_megatron
 from megatron.training.argument_utils import inference_cfg_container_from_args
+from megatron.training.arguments import parse_and_validate_args
+from megatron.training.checkpointing import load_weights
+from megatron.training.global_vars import get_run_config, set_run_config
+from megatron.training.initialize import initialize_megatron
 
 
 def run_mcore_vision(model_path):
@@ -69,7 +69,7 @@ def run_mcore_vision(model_path):
 
     vision_model = model[0].module.vision_model
 
-    load_checkpoint([vision_model], None, None)
+    load_weights([vision_model], get_run_config().checkpoint.load)
 
     vision_model.eval()
 

@@ -13,7 +13,6 @@ from megatron.core.transformer.heterogeneous.heterogeneous_config import (
     AttentionConfig,
     HeterogeneousTransformerConfig,
     MLPConfig,
-    TransformerBlockConfig,
 )
 from megatron.core.transformer.heterogeneous.linear_replacements import ColumnParallelLinearGathered
 from megatron.core.transformer.identity_op import IdentityFuncOp, IdentityOp
@@ -134,30 +133,6 @@ def _get_heterogenous_mlp_spec(mlp_config: MLPConfig, use_te: bool):
         )
 
 
-def _get_sharded_state_dict_keys_map(block_config: TransformerBlockConfig, use_te: bool):
-    """
-    Generate a mapping of sharded state dictionary keys.
-    Mapping in case of not using Transformer Engine with regular attention and mlp.
-    Args:
-        block_config (TransformerBlockConfig): The configuration of the transformer block.
-        use_te (bool): Flag indicating whether to use Transformer Engine.
-
-    Returns:
-        dict: A dictionary mapping sharded state dictionary keys.
-    """
-    mapping = {}
-    if not use_te:
-        if block_config.attention.num_query_groups is not None:
-            mapping.update({"input_layernorm.": "self_attention.linear_qkv.layer_norm_"})
-        if block_config.attention.replace_with_linear:
-            mapping.update({"input_layernorm.": "self_attention.layer_norm_"})
-        if block_config.mlp.ffn_hidden_size is not None:
-            mapping.update({"pre_mlp_layernorm.": "mlp.linear_fc1.layer_norm_"})
-        if block_config.mlp.replace_with_linear:
-            mapping.update({"pre_mlp_layernorm.": "mlp.layer_norm_"})
-    return mapping
-
-
 def get_gpt_heterogeneous_layer_spec(
     config: HeterogeneousTransformerConfig,
     use_te: bool = False,
@@ -193,7 +168,6 @@ def get_gpt_heterogeneous_layer_spec(
                 pre_mlp_layernorm=_get_layer_norm(block_params.mlp, use_te, config.normalization),
                 mlp=_get_heterogenous_mlp_spec(block_params.mlp, use_te),
                 mlp_bda=get_bias_dropout_add if not block_params.mlp.no_op else IdentityFuncOp,
-                sharded_state_dict_keys_map=_get_sharded_state_dict_keys_map(block_params, use_te),
             ),
         )
         for block_params in config.per_block_parameters

@@ -386,26 +386,6 @@ def test_attention_output_norm_precedes_sigmoid_gate():
     torch.testing.assert_close(attention._apply_output_gate(x, gate), expected)
 
 
-def test_shared_expert_norm_checkpoint_uses_ordinary_tp_replicas():
-    experts = MuseSparkExperts.__new__(MuseSparkExperts)
-    nn.Module.__init__(experts)
-    experts.post_expert_norm = nn.Identity()
-    experts.attention_tp_group = object()
-    metadata = {"dp_cp_group": object()}
-    key = "decoder.layers.1.mlp.experts.post_expert_norm.weight"
-    with (
-        patch.object(TEGroupedMLP, "sharded_state_dict", return_value={key: "expert-tp-replica"}),
-        patch(
-            "megatron.bridge.models.muse.muse_spark_open.modeling.blocks.sharded_state_dict_default",
-            return_value={key: "ordinary-tp-replica"},
-        ) as shared_state,
-    ):
-        state = experts.sharded_state_dict("decoder.layers.1.mlp.experts.", (), metadata)
-    assert state[key] == "ordinary-tp-replica"
-    assert shared_state.call_args.kwargs["tp_group"] is experts.attention_tp_group
-    assert shared_state.call_args.args[3] is metadata
-
-
 def test_media_features_call_hf_towers_and_trim_audio_padding():
     model = MuseSparkModel.__new__(MuseSparkModel)
     nn.Module.__init__(model)

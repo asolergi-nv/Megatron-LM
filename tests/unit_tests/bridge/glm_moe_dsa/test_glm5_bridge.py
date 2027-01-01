@@ -737,9 +737,7 @@ class TestGLM5BridgeModelConfig:
 
         # The loader expects a torch_dist checkpoint; this test only exercises its config path.
         with patch.object(
-            checkpoint_module.dist_checkpointing,
-            "check_is_distributed_checkpoint",
-            return_value=True,
+            checkpoint_module, "find_checkpoint", side_effect=lambda path, step=None: path,
         ):
             loaded, _ = checkpoint_module.load_model_config(str(tmp_path))
 

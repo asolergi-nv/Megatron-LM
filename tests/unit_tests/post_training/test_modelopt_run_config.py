@@ -1,6 +1,5 @@
 # Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
 
-from contextlib import nullcontext
 from unittest.mock import Mock, patch
 
 import pytest
@@ -23,7 +22,6 @@ _NON_MODELOPT_OPTION_OVERRIDES = (
     {"export_force_local_attention": True},
     {"export_real_quant_cfg": "fp8_real_quant"},
     {"export_kd_teacher_model_config": "/teacher.yaml"},
-    {"export_kd_teacher_ckpt_format": "torch_dist"},
     {"export_kd_cfg": "/kd.yaml"},
     {"qad_train_target": "base"},
     {"freeze_base_for_mtp": True},
@@ -34,36 +32,20 @@ _NON_MODELOPT_OPTION_OVERRIDES = (
 
 
 @pytest.mark.parametrize(
-    "overrides,load,checkpoint_has_state,expected,assert_args_unchanged",
+    "overrides,expected",
     [
-        ({"modelopt_enabled": True}, None, False, True, True),
-        ({"export_kd_teacher_load": "/teacher"}, None, False, True, True),
-        ({}, "/modelopt-checkpoint", True, True, False),
-        ({}, None, False, False, False),
-        *[(option, None, False, False, False) for option in _NON_MODELOPT_OPTION_OVERRIDES],
+        ({"modelopt_enabled": True}, True),
+        ({"export_kd_teacher_load": "/teacher"}, True),
+        ({"load": "/checkpoint"}, False),
+        ({}, False),
+        *[(option, False) for option in _NON_MODELOPT_OPTION_OVERRIDES],
     ],
 )
-def test_should_use_modelopt_config(
-    overrides, load, checkpoint_has_state, expected, assert_args_unchanged
-):
+def test_should_use_modelopt_config(overrides, expected):
     args = make_modelopt_test_args(**overrides)
-    args.load = load
-    original_args = vars(args).copy()
-    patch_ctx = (
-        patch("megatron.post_training.checkpointing.has_modelopt_state", return_value=True)
-        if checkpoint_has_state
-        else nullcontext()
-    )
-    with patch_ctx as has_state:
-        result = modelopt_utils.should_use_modelopt_config(args)
-    assert result is expected
-    if checkpoint_has_state:
-        has_state.assert_called_once()
-        assert has_state.call_args.args == (load,)
-        checkpoint = has_state.call_args.kwargs["checkpoint"]
-        assert checkpoint.load == load and checkpoint.ckpt_format == args.ckpt_format
-    if assert_args_unchanged:
-        assert vars(args) == original_args
+    original = vars(args).copy()
+    assert modelopt_utils.should_use_modelopt_config(args) is expected
+    assert vars(args) == original
 
 
 @pytest.mark.parametrize("hybrid", [False, True])
@@ -169,7 +151,6 @@ def test_inference_uses_config_without_cli_enable_flag():
 
     args = Namespace(
         load="/configured",
-        ckpt_format="torch_dist",
         inference_ckpt_non_strict=False,
         checkpoint_model_prefix="",
         transformer_impl="transformer_engine",
@@ -177,7 +158,7 @@ def test_inference_uses_config_without_cli_enable_flag():
     stage = Mock()
     cfg = Mock(
         model=Mock(transformations=object()),
-        checkpoint=Namespace(load="/configured", ckpt_format="torch_dist"),
+        checkpoint=Namespace(load="/configured", ckpt_step=None),
     )
     loaded = []
     with (
@@ -186,7 +167,7 @@ def test_inference_uses_config_without_cli_enable_flag():
         patch.object(utils, "build_inference_models", return_value=[stage]) as build,
         patch.object(utils, "get_model_builder") as legacy_builder,
         patch.object(
-            utils, "load_checkpoint", side_effect=lambda **kw: loaded.append(kw["ddp_model"])
+            utils, "load_weights", side_effect=lambda model, *a, **kw: loaded.append(model)
         ),
     ):
         assert utils.get_model_for_inference() is stage

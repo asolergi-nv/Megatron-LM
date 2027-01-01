@@ -61,10 +61,6 @@ class TEFusedMoEOp(MegakernelBackend):
         self._mega_op_key = None
         self._ep_config = None
 
-    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-        """Native expert modules own the canonical checkpoint entries."""
-        return {}
-
     def invalidate_ep_bootstrap(self) -> None:
         """Discard per-layer state before the runner releases the shared EP context."""
         self._ep_config = None

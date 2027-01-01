@@ -110,7 +110,7 @@ def validate_coefficient_type(coefficient_type: str) -> None:
 
 
 def _eopt_init_state_fn(opt, config=None):
-    """Initialize emerging optimizer state for torch_dist checkpoint format."""
+    """Initialize emerging optimizer state."""
     for group in opt.param_groups:
         # Checkpoint init needs state for all parameters, including those without grads yet.
         opt._init_group(group, skip_non_grad_params=False)

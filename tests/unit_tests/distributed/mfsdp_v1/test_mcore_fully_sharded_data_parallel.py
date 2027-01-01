@@ -214,7 +214,6 @@ class TestFullyShardedDataParallel:
                 clip_grad=0.0,
             ),
             [model],
-            use_gloo_process_groups=False,
         )
         assert isinstance(optimizer, DistributedOptimizer)
         pgb = model.param_and_grad_buffer
@@ -398,8 +397,6 @@ class TestFullyShardedDataParallel:
             model_chunks=[fsdp_model1],
             per_model_buffers={0: [fsdp_model1.param_and_grad_buffer]},
             data_parallel_group=fsdp_model1.megatron_fsdp_dist_index.get_dp_group(),
-            data_parallel_group_gloo=None,
-            data_parallel_group_idx=0,
             distributed_optimizer_instance_id=0,
         )
 
@@ -411,8 +408,6 @@ class TestFullyShardedDataParallel:
             model_chunks=[fsdp_model2],
             per_model_buffers={0: [fsdp_model2.param_and_grad_buffer]},
             data_parallel_group=fsdp_model2.megatron_fsdp_dist_index.get_dp_group(),
-            data_parallel_group_gloo=None,
-            data_parallel_group_idx=0,
             distributed_optimizer_instance_id=1,
         )
 
@@ -582,8 +577,6 @@ class TestFullyShardedDataParallel:
             model_chunks=[fsdp_model],
             per_model_buffers={0: [fsdp_model.param_and_grad_buffer]},
             data_parallel_group=fsdp_model.megatron_fsdp_dist_index.get_dp_group(),
-            data_parallel_group_gloo=None,
-            data_parallel_group_idx=0,
             distributed_optimizer_instance_id=0,
         )
 
@@ -730,8 +723,6 @@ class TestFullyShardedDataParallel:
             model_chunks=[baseline_fsdp_model],
             per_model_buffers={0: [baseline_fsdp_model.param_and_grad_buffer]},
             data_parallel_group=baseline_fsdp_model.megatron_fsdp_dist_index.get_dp_group(),
-            data_parallel_group_gloo=None,
-            data_parallel_group_idx=0,
             distributed_optimizer_instance_id=0,
         )
 
@@ -743,8 +734,6 @@ class TestFullyShardedDataParallel:
             model_chunks=[target_fsdp_model],
             per_model_buffers={0: [target_fsdp_model.param_and_grad_buffer]},
             data_parallel_group=target_fsdp_model.megatron_fsdp_dist_index.get_dp_group(),
-            data_parallel_group_gloo=None,
-            data_parallel_group_idx=0,
             distributed_optimizer_instance_id=1,
         )
 
@@ -853,8 +842,6 @@ class TestFullyShardedDataParallel:
                 model_chunks=[fsdp_model],
                 per_model_buffers={0: [fsdp_model.param_and_grad_buffer]},
                 data_parallel_group=fsdp_model.megatron_fsdp_dist_index.get_dp_group(),
-                data_parallel_group_gloo=None,
-                data_parallel_group_idx=0,
                 distributed_optimizer_instance_id=distributed_optimizer_instance_id,
             )
 
@@ -1148,7 +1135,6 @@ class TestMegatronFSDPE2E:
         outputs = TestMegatronFSDPE2E._training_loop(
             use_megatron_fsdp=True,
             init_model_with_meta_device=init_model_with_meta_device,
-            ckpt_format="fsdp_dtensor",
             gradient_accumulation_fusion=False,
             **spec_configs,
         )
@@ -1278,7 +1264,6 @@ class TestMegatronFSDPE2E:
             bf16=True,
             grad_reduce_in_bf16=True,
             use_megatron_fsdp=True,
-            ckpt_format="fsdp_dtensor",
             use_precision_aware_optimizer=True,
             cuda_graph_impl="full_iteration",
             check_for_nan_in_loss_and_grad=False,
@@ -1767,8 +1752,6 @@ class TestFsdpHybridModelDoubleBuffer:
             model_chunks=[fsdp_model],
             per_model_buffers={0: [fsdp_model.param_and_grad_buffer]},
             data_parallel_group=fsdp_model.megatron_fsdp_dist_index.get_dp_group(),
-            data_parallel_group_gloo=None,
-            data_parallel_group_idx=0,
             distributed_optimizer_instance_id=0,
         )
 

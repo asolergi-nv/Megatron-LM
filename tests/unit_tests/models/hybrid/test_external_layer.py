@@ -9,7 +9,6 @@ import pytest
 import torch
 
 from examples.custom_layer.example import GainLayer
-from megatron.core import dist_checkpointing
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.models.hybrid.hybrid_layer_allocation import (
     MTPSplit,
@@ -30,7 +29,6 @@ from megatron.core.transformer.mlp import MLP
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
-from tests.unit_tests.dist_checkpointing import TempNamedDir
 from tests.unit_tests.models.hybrid.external_layer import ExternalGainConfig, ExternalGainLayer
 from tests.unit_tests.test_utilities import Utils, make_flops_test_layer
 
@@ -659,37 +657,3 @@ def test_external_layer_real_model_mtp_clones_and_backward(gpu_model_parallel):
     mtp_layers[0].config.notes.append("physical MTP layer")
     assert source.notes == ["external"]
     assert mtp_layers[1].config.notes == ["external"]
-
-
-def test_external_layer_real_model_checkpoint_resume(gpu_model_parallel, tmp_path_dist_ckpt):
-    model, source = _gpu_model(gpu_model_parallel)
-    optimizer = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
-
-    def step(current, current_optimizer):
-        current_optimizer.zero_grad()
-        loss = _gpu_loss(current)
-        loss.backward()
-        current_optimizer.step()
-        return loss.detach()
-
-    step(model, optimizer)
-    metadata = {"dp_cp_group": gpu_model_parallel.dp_cp}
-    with TempNamedDir(tmp_path_dist_ckpt / "external_hybrid_layer") as checkpoint_dir:
-        dist_checkpointing.save(
-            {
-                "model": model.sharded_state_dict(metadata=metadata),
-                "optimizer": optimizer.state_dict(),
-            },
-            checkpoint_dir,
-        )
-        resumed, _ = _gpu_model(gpu_model_parallel)
-        resumed_optimizer = torch.optim.SGD(resumed.parameters(), lr=0.01, momentum=0.9)
-        restored = dist_checkpointing.load(
-            {"model": resumed.sharded_state_dict(metadata=metadata)}, checkpoint_dir
-        )
-        resumed.load_state_dict(restored["model"])
-        resumed_optimizer.load_state_dict(restored["optimizer"])
-        torch.testing.assert_close(step(resumed, resumed_optimizer), step(model, optimizer))
-        for original, recovered in zip(model.parameters(), resumed.parameters(), strict=True):
-            torch.testing.assert_close(recovered, original)
-    assert source.notes == ["external"]

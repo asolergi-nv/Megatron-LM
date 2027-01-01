@@ -6,7 +6,7 @@
 
 import logging
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import cached_property, partial
 from typing import List, Optional, Tuple, Union
 
@@ -15,12 +15,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from megatron.core import tensor_parallel
-from megatron.core.dist_checkpointing import ShardedTensor
-from megatron.core.dist_checkpointing.mapping import (
-    LocalNonpersistentObject,
-    ReplicaId,
-    ShardedTensorFactory,
-)
 from megatron.core.inference.contexts import BaseInferenceContext, DynamicInferenceContext
 from megatron.core.inference.contexts.attention_context.triton.tensor_ops import (
     tensor_masked_update,
@@ -50,12 +44,7 @@ from megatron.core.transformer.module import (
     mark_keep_in_fp32,
 )
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
-from megatron.core.transformer.utils import (
-    ensure_metadata_has_dp_cp_group,
-    make_sharded_tensors_for_checkpoint,
-    sharded_state_dict_default,
-)
-from megatron.core.utils import deprecate_inference_params, get_pg_rank, get_pg_size
+from megatron.core.utils import deprecate_inference_params
 
 if HAVE_GTP:
     from megatron.core.tensor_parallel.gtp_api import is_gtp_param
@@ -157,20 +146,6 @@ class ExtendedRMSNorm(RMSNormGated):
     """
     RMSNormGated with sharded state dict.
     """
-
-    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-        """Sharding along axis 0, bias not sharded"""
-        metadata = ensure_metadata_has_dp_cp_group(metadata)
-        state_dict = self.state_dict(prefix="", keep_vars=True)
-        return make_sharded_tensors_for_checkpoint(
-            state_dict,
-            prefix,
-            {"weight": 0},
-            sharded_offsets,
-            tp_group=self.tp_group,
-            dp_cp_group=metadata["dp_cp_group"],
-        )
-
 
 @dataclass
 class GatedDeltaProductMixerSubmodules:
@@ -406,7 +381,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
 
         # The fused projection packs independently TP-sharded components. Refit
         # uses their local sizes to preserve semantic order when TP size changes.
-        in_proj_partition_sizes, _ = _get_in_proj_checkpoint_split_layout(
+        in_proj_partition_sizes = _in_proj_partition_sizes(
             self.d_inner_local_tp,
             self.ngroups_local_tp * self.d_state,
             self.nheads_local_tp,
@@ -439,7 +414,7 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
                 setattr(self.conv1d.bias, "tensor_model_parallel", True)
                 setattr(self.conv1d.bias, "partition_dim", 0)
 
-            conv_partition_sizes, _ = _get_conv_checkpoint_split_layout(
+            conv_partition_sizes = _conv_partition_sizes(
                 self.d_inner_local_tp, self.ngroups_local_tp * self.d_state, self.num_householder
             )
             setattr(self.conv1d.weight, "partition_sizes", conv_partition_sizes)
@@ -1661,135 +1636,10 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
                 ssm_state.zero_()
         return conv_state, ssm_state
 
-    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-        """Provide a sharded state dictionary for distributed checkpointing."""
-        # Guard for cases metadata is not provided
-        metadata = ensure_metadata_has_dp_cp_group(metadata)
-
-        sharded_state_dict = {}
-        # Parameters
-        self._save_to_state_dict(sharded_state_dict, "", keep_vars=True)
-        sharded_state_dict = make_sharded_tensors_for_checkpoint(
-            sharded_state_dict,
-            prefix,
-            tensor_parallel_layers_axis_map={
-                "A_log": 0,
-                "dt_bias": 0,
-                "D": 0,
-            },  # parameters sharded across TP
-            sharded_offsets=sharded_offsets,
-            tp_group=self.pg_collection.tp,
-            dp_cp_group=metadata["dp_cp_group"],
-        )
-        # Submodules
-        for name, module in self.named_children():
-            if name == "conv1d":
-                # Add TP sharding for Conv1d
-                module_sd = module.state_dict(prefix="", keep_vars=True)
-                module_sharded_sd = make_sharded_tensors_for_checkpoint(
-                    module_sd,
-                    f"{prefix}{name}.",
-                    {"weight": 0, "bias": 0},
-                    sharded_offsets,
-                    tp_group=self.pg_collection.tp,
-                    dp_cp_group=metadata["dp_cp_group"],
-                )
-
-            else:
-                module_sharded_sd = sharded_state_dict_default(
-                    module,
-                    f"{prefix}{name}.",
-                    sharded_offsets,
-                    metadata,
-                    tp_group=self.pg_collection.tp,
-                )
-
-            sharded_state_dict.update(module_sharded_sd)
-
-        # At this point the TP sharding is correctly defined for each tensor, but some of the
-        # tensors must be additionally split into separate parts
-        in_proj_dim = (
-            self.d_inner_local_tp * (1 + self.num_householder)
-            + (1 + self.num_householder) * self.ngroups_local_tp * self.d_state
-            + self.nheads_local_tp * (1 + self.num_householder)
-        )
-        # Under GTP, in_proj.weight is GTP-sliced along axis 0 and padded at the tail, so its
-        # shard boundaries don't line up with the [z|V*|K*|Q|b*|a] split boundaries. Each rank
-        # saves the pieces of the split sections that its own rows cover (see
-        # _gtp_split_tensor_factory), so the checkpoint matches a non-GTP run without gathering.
-        in_proj_gtp_remat_size = getattr(self.in_proj.weight, "gtp_remat_size", 1)
-        in_proj_is_gtp = (
-            in_proj_gtp_remat_size > 1 and HAVE_GTP and is_gtp_param(self.in_proj.weight)
-        )
-        if not in_proj_is_gtp:
-            assert sharded_state_dict[f"{prefix}in_proj.weight"].data.size(0) == in_proj_dim, (
-                in_proj_dim,
-                sharded_state_dict[f"{prefix}in_proj.weight"],
-            )
-
-        # V, K, and b are laid out householder-major on every TP rank:
-        #
-        #   rank r: [M0-local-r, M1-local-r, ..., M(M-1)-local-r]
-        #
-        # Treating the entire M-expanded block as one TP shard would make a
-        # resharded TP=1 tensor rank-major instead:
-        #
-        #   [rank0-all-M, rank1-all-M, ...]
-        #
-        # That ordering is incompatible with the forward rearranges, which
-        # expect [M0-all-ranks, M1-all-ranks, ...].  Give every householder
-        # copy its own checkpoint key so DCP concatenates TP shards within a
-        # copy before the copies are concatenated by the factory merge.
-        in_proj_split_sections, in_proj_split_names = _get_in_proj_checkpoint_split_layout(
-            self.d_inner_local_tp,
-            self.ngroups_local_tp * self.d_state,
-            self.nheads_local_tp,
-            self.num_householder,
-        )
-        for in_proj_param in ["in_proj.weight", "in_proj.bias"]:
-            key = f"{prefix}{in_proj_param}"
-            if key not in sharded_state_dict:
-                continue
-            if in_proj_is_gtp and in_proj_param == "in_proj.weight":
-                sharded_state_dict[key] = _gtp_split_tensor_factory(
-                    sharded_state_dict[key],
-                    in_proj_split_sections,
-                    in_proj_split_names,
-                    gtp_remat_rank=torch.distributed.get_rank(self.in_proj.weight.group),
-                    tp_rank=get_pg_rank(self.pg_collection.tp),
-                    tp_size=get_pg_size(self.pg_collection.tp),
-                )
-            else:
-                sharded_state_dict[key] = _split_tensor_factory(
-                    sharded_state_dict[key], in_proj_split_sections, in_proj_split_names, 0
-                )
-
-        conv_dim = (
-            self.d_inner_local_tp * self.num_householder
-            + (1 + self.num_householder) * self.ngroups_local_tp * self.d_state
-        )
-        assert sharded_state_dict[f"{prefix}conv1d.weight"].data.size(0) == conv_dim, (
-            conv_dim,
-            sharded_state_dict[f"{prefix}conv1d.weight"],
-        )
-
-        conv_split_sections, conv_split_names = _get_conv_checkpoint_split_layout(
-            self.d_inner_local_tp, self.ngroups_local_tp * self.d_state, self.num_householder
-        )
-        for conv_param in ["conv1d.weight", "conv1d.bias"]:
-            key = f"{prefix}{conv_param}"
-            if key in sharded_state_dict:
-                sharded_state_dict[key] = _split_tensor_factory(
-                    sharded_state_dict[key], conv_split_sections, conv_split_names, 0
-                )
-
-        return sharded_state_dict
-
-
-def _get_in_proj_checkpoint_split_layout(
+def _in_proj_partition_sizes(
     d_inner_local_tp: int, group_state_local_tp: int, nheads_local_tp: int, num_householder: int
-) -> Tuple[List[int], List[str]]:
-    """Return TP-reshardable splits for the packed ``[z,V,K,Q,b,a]`` projection."""
+) -> List[int]:
+    """Return local partition sizes for the packed ``[z,V,K,Q,b,a]`` projection."""
     sections = (
         [d_inner_local_tp]
         + [d_inner_local_tp] * num_householder
@@ -1798,186 +1648,16 @@ def _get_in_proj_checkpoint_split_layout(
         + [nheads_local_tp] * num_householder
         + [nheads_local_tp]
     )
-    names = (
-        ["z"]
-        + [f"V{i}" for i in range(num_householder)]
-        + [f"K{i}" for i in range(num_householder)]
-        + ["Q"]
-        + [f"b{i}" for i in range(num_householder)]
-        + ["a"]
-    )
-    return sections, names
+    return sections
 
 
-def _get_conv_checkpoint_split_layout(
+def _conv_partition_sizes(
     d_inner_local_tp: int, group_state_local_tp: int, num_householder: int
-) -> Tuple[List[int], List[str]]:
-    """Return TP-reshardable splits for the packed ``[V,K,Q]`` convolution."""
+) -> List[int]:
+    """Return local partition sizes for the packed ``[V,K,Q]`` convolution."""
     sections = (
         [d_inner_local_tp] * num_householder
         + [group_state_local_tp] * num_householder
         + [group_state_local_tp]
     )
-    names = (
-        [f"V{i}" for i in range(num_householder)]
-        + [f"K{i}" for i in range(num_householder)]
-        + ["Q"]
-    )
-    return sections, names
-
-
-def _split_tensor_factory(
-    orig_sh_ten: ShardedTensor, split_sections: List[int], split_names: List[str], split_dim: int
-) -> ShardedTensorFactory:
-    """Builds a factory that splits a given ShardedTensor into several independent chunks."""
-    assert isinstance(orig_sh_ten, ShardedTensor), type(orig_sh_ten)
-    orig_sh_ten_no_data = orig_sh_ten.without_data()  # remove `data` reference
-
-    if sum(split_sections) != orig_sh_ten_no_data.local_shape[split_dim]:
-        raise ValueError(
-            f"Split sections must cover the whole dimension size, "
-            f"got {split_sections=} vs dimensions size "
-            f"{orig_sh_ten_no_data.local_shape[split_dim]}"
-        )
-
-    assert not isinstance(
-        split_sections, int
-    ), "Splitting into predefined section sizes is supported (`split_sections` must be a list)"
-    assert len(split_sections) == len(split_names), (len(split_sections), len(split_names))
-
-    @torch.no_grad()
-    def sh_ten_build_fn(
-        key: str, t: torch.Tensor, replica_id: ReplicaId, flattened_range: Optional[slice]
-    ):
-        factory_sh_ten = replace(
-            orig_sh_ten_no_data,
-            key=key,
-            data=t,
-            dtype=t.dtype,
-            replica_id=replica_id,
-            flattened_range=flattened_range,
-        )
-
-        chunk_sh_tens = []
-        split_start = 0
-        for split_size, split_name in zip(split_sections, split_names):
-            split_chunks = factory_sh_ten.narrow(split_dim, split_start, split_size)
-            for sh_ten in split_chunks:
-                sh_ten.key = f"{sh_ten.key}.{split_name}"
-            chunk_sh_tens.extend(split_chunks)
-            split_start += split_size
-
-        assert split_start == orig_sh_ten_no_data.local_shape[split_dim], (
-            split_start,
-            orig_sh_ten_no_data.local_shape[split_dim],
-        )
-        assert sum(sh_ten.data.numel() for sh_ten in chunk_sh_tens) == t.numel(), (
-            chunk_sh_tens,
-            t.shape,
-        )
-        return chunk_sh_tens
-
-    @torch.no_grad()
-    def sh_ten_merge_fn(sub_state_dict):
-        return torch.cat(sub_state_dict)
-
-    return ShardedTensorFactory(
-        orig_sh_ten.key, orig_sh_ten.data, sh_ten_build_fn, sh_ten_merge_fn, orig_sh_ten.replica_id
-    )
-
-
-def _gtp_split_tensor_factory(
-    orig_sh_ten: ShardedTensor,
-    split_sections: List[int],
-    split_names: List[str],
-    gtp_remat_rank: int,
-    tp_rank: int,
-    tp_size: int,
-) -> ShardedTensorFactory:
-    """Split a GTP shard of a TP-local tensor along dim 0 without gathering it.
-
-    ``orig_sh_ten.data`` holds rows ``[gtp_remat_rank * R, (gtp_remat_rank + 1) * R)`` of the
-    TP-local tensor (R = local rows), zero-padded past ``sum(split_sections)``. Each split section
-    is a contiguous block of TP-local rows, so this rank saves, as views of its shard, the parts of
-    every section its rows cover, at their offsets within the section. The keys and global shapes
-    match ``_split_tensor_factory`` in a non-GTP run, so the checkpoint is the same either way;
-    shard boundaries are uneven, which DCP stores as-is. Pad rows are not saved.
-    """
-    assert isinstance(orig_sh_ten, ShardedTensor), type(orig_sh_ten)
-    orig_sh_ten_no_data = orig_sh_ten.without_data()  # remove `data` reference
-    prepend_axis_num = orig_sh_ten_no_data.prepend_axis_num
-    prepend_shape = orig_sh_ten_no_data.global_shape[:prepend_axis_num]
-    prepend_offset = orig_sh_ten_no_data.global_offset[:prepend_axis_num]
-    local_rows, *trailing_shape = orig_sh_ten_no_data.local_shape
-    trailing_shape = tuple(trailing_shape)
-    shard_start = gtp_remat_rank * local_rows
-    shard_end = min(shard_start + local_rows, sum(split_sections))
-    valid_rows = max(0, shard_end - shard_start)
-    assert len(split_sections) == len(split_names), (len(split_sections), len(split_names))
-
-    # (name, rows of this shard, offset in the section's global dim 0, section's global dim 0).
-    pieces = []
-    section_start = 0
-    for section_size, section_name in zip(split_sections, split_names):
-        piece_start = max(section_start, shard_start)
-        piece_end = min(section_start + section_size, shard_end)
-        if piece_start < piece_end:
-            pieces.append(
-                (
-                    section_name,
-                    slice(piece_start - shard_start, piece_end - shard_start),
-                    tp_rank * section_size + piece_start - section_start,
-                    tp_size * section_size,
-                )
-            )
-        section_start += section_size
-
-    @torch.no_grad()
-    def sh_ten_build_fn(
-        key: str, t: torch.Tensor, replica_id: ReplicaId, flattened_range: Optional[slice]
-    ):
-        assert flattened_range is None, "flattened_range is not supported"
-        if not pieces:
-            # An empty list is dropped by checkpoint preprocessing, leaving the factory
-            # without a value to merge on load. Keep a local-only, zero-element tensor
-            # so the key and device survive without saving padding or retaining shard data.
-            return [LocalNonpersistentObject(t.new_empty((0,) + trailing_shape))]
-        chunk_sh_tens = []
-        for section_name, rows, section_offset, section_global_rows in pieces:
-            chunk = t[rows]
-            chunk_sh_tens.append(
-                ShardedTensor(
-                    key=f"{key}.{section_name}",
-                    data=chunk,
-                    dtype=chunk.dtype,
-                    local_shape=tuple(chunk.shape),
-                    global_shape=prepend_shape + (section_global_rows,) + trailing_shape,
-                    global_offset=prepend_offset + (section_offset,) + (0,) * len(trailing_shape),
-                    axis_fragmentations=None,
-                    replica_id=replica_id,
-                    prepend_axis_num=prepend_axis_num,
-                )
-            )
-        return chunk_sh_tens
-
-    @torch.no_grad()
-    def sh_ten_merge_fn(sub_state_dict):
-        # Rebuild the live shard: the loaded pieces, then zeros for the pad rows, as at init.
-        # Pad rows share MXFP8 scaling blocks with real rows, so they must not hold garbage.
-        merged = torch.empty(
-            (local_rows,) + trailing_shape,
-            dtype=orig_sh_ten_no_data.dtype,
-            device=sub_state_dict[0].device,
-        )
-        if valid_rows:
-            torch.cat(sub_state_dict, out=merged[:valid_rows])
-        merged[valid_rows:].zero_()
-        return merged
-
-    # A fresh view, so the optimizer's identity match against the live param (or against the
-    # ``_gtp_dequant_src`` backlink of a dequantized copy) does not pick up this factory; the
-    # optimizer keeps saving its per-shard GTP state (see _backfill_gtp_sharded_param_map).
-    data = orig_sh_ten.data.view_as(orig_sh_ten.data)
-    return ShardedTensorFactory(
-        orig_sh_ten.key, data, sh_ten_build_fn, sh_ten_merge_fn, orig_sh_ten.replica_id
-    )
+    return sections

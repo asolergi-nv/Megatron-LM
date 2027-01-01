@@ -114,7 +114,6 @@ def create_test_args(tp, grouped_gemm, swiglu, squared_relu, use_te):
     args.context_parallel_size = 1
     args.num_experts = None
     args.train_iters = 1
-    args.ckpt_format = 'torch_dist'
     args.moe_router_topk = 2
     args.moe_router_pre_softmax = False
     args.lr = 3e-5

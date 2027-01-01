@@ -2,13 +2,12 @@
 
 
 import math
-from typing import Optional, Tuple
+from typing import Optional
 
 import torch
 from torch import Tensor
 
 from megatron.core import parallel_state, tensor_parallel
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.fusions.fused_softmax import FusedScaleMaskSoftmax
 from megatron.core.packed_seq_params import PackedSeqParams
 from megatron.core.process_groups_config import (
@@ -18,11 +17,7 @@ from megatron.core.process_groups_config import (
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.transformer.utils import (
-    attention_mask_func,
-    is_layer_window_attention,
-    make_sharded_tensors_for_checkpoint,
-)
+from megatron.core.transformer.utils import attention_mask_func, is_layer_window_attention
 from megatron.core.utils import divide
 
 
@@ -148,7 +143,7 @@ class DotProductAttention(MegatronModule):
             )
             if config.perform_initialization:
                 self.softmax_offset = config.init_method(self.softmax_offset)
-            # Head-sharded across TP (matches sharded_state_dict partition dim 0). Mark
+            # Head-sharded across TP. Mark
             # so clip-norm keeps every rank's sink grads (same family as #5916).
             tensor_parallel.set_tensor_model_parallel_attributes(self.softmax_offset, True, 0, 1)
         else:
@@ -270,23 +265,3 @@ class DotProductAttention(MegatronModule):
         context = context.view(*new_context_shape)
 
         return context
-
-    def sharded_state_dict(
-        self,
-        prefix: str = '',
-        sharded_offsets: Tuple[Tuple[int, int, int], ...] = (),
-        metadata: Optional[dict] = None,
-    ) -> ShardedStateDict:
-        """Sharded state dict for the learnable softmax offset parameter"""
-        if self.config.softmax_type == "learnable":
-            state_dict = self.state_dict(prefix="", keep_vars=True)
-        else:
-            state_dict = {}
-        return make_sharded_tensors_for_checkpoint(
-            state_dict,
-            prefix,
-            {'softmax_offset': 0},
-            sharded_offsets,
-            tp_group=self.tp_group,
-            dp_cp_group=metadata['dp_cp_group'],
-        )

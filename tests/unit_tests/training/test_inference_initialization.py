@@ -47,7 +47,7 @@ def test_generate_samples_uses_inference_startup(monkeypatch, load_checkpoint, c
     for name in (
         "set_run_config",
         "initialize_megatron",
-        "load_checkpoint",
+        "load_weights",
         "generate_and_write_samples_conditional",
         "generate_and_write_samples_unconditional",
     ):
@@ -60,9 +60,9 @@ def test_generate_samples_uses_inference_startup(monkeypatch, load_checkpoint, c
     calls["set_run_config"].assert_called_once_with(cfg)
     calls["initialize_megatron"].assert_called_once_with()
     if load_checkpoint:
-        calls["load_checkpoint"].assert_called_once_with([model], None, None)
+        calls["load_weights"].assert_called_once_with([model], "checkpoint")
     else:
-        calls["load_checkpoint"].assert_not_called()
+        calls["load_weights"].assert_not_called()
     selected = "conditional" if conditional else "unconditional"
     other = "unconditional" if conditional else "conditional"
     calls[f"generate_and_write_samples_{selected}"].assert_called_once_with(model)
@@ -515,8 +515,6 @@ def test_dynamic_server_uses_inference_checkpoint_loader(monkeypatch, run_config
     from examples.inference.advanced import vlm_dynamic_inference
 
     args = Namespace(inference_ckpt_non_strict=False)
-    # The load directory is the section's; inference sets exit_on_missing_checkpoint on the
-    # section before loading (the namespace is not written).
     run_config.checkpoint.load = "checkpoint"
     assert run_config.checkpoint.exit_on_missing_checkpoint is False
     if is_mimo:
@@ -533,29 +531,11 @@ def test_dynamic_server_uses_inference_checkpoint_loader(monkeypatch, run_config
     monkeypatch.setattr(vlm_dynamic_inference, "get_args", lambda: args)
     monkeypatch.setattr(vlm_dynamic_inference, "_get_model", Mock(return_value=[model]))
     load = Mock()
-    monkeypatch.setattr(vlm_dynamic_inference, "load_checkpoint", load)
-
-    def check_mimo(received_args, received_model):
-        load.assert_called_once_with(
-            ddp_model=[model], optimizer=None, opt_param_scheduler=None, strict=True
-        )
-        assert received_args is args
-        assert received_model is model
-        model.eval.assert_not_called()
-
-    check = Mock(side_effect=check_mimo)
-    monkeypatch.setattr(vlm_dynamic_inference, "_check_mimo_checkpoint_fully_loaded", check)
+    monkeypatch.setattr(vlm_dynamic_inference, "load_weights", load)
 
     assert vlm_dynamic_inference.get_model(is_vlm=is_vlm) is model
-    assert run_config.checkpoint.exit_on_missing_checkpoint is True
-    assert not hasattr(args, "exit_on_missing_checkpoint")
-    load.assert_called_once_with(
-        ddp_model=[model], optimizer=None, opt_param_scheduler=None, strict=True
-    )
-    if is_mimo:
-        check.assert_called_once_with(args, model)
-    else:
-        check.assert_not_called()
+    assert run_config.checkpoint.exit_on_missing_checkpoint is False
+    load.assert_called_once_with([model], "checkpoint", step=None, process_group=None)
     model.eval.assert_called_once()
 
 
@@ -584,9 +564,8 @@ def test_dynamic_server_builds_vlm_shards_with_local_parallel_sizes(
     monkeypatch.setitem(sys.modules, "model", provider_module)
     monkeypatch.setitem(sys.modules, "mimo_checkpoint_model", provider_module)
     monkeypatch.setattr(vlm_dynamic_inference, "get_args", lambda: args)
-    monkeypatch.setattr(vlm_dynamic_inference, "_check_mimo_checkpoint_fully_loaded", Mock())
     load = Mock()
-    monkeypatch.setattr(vlm_dynamic_inference, "load_checkpoint", load)
+    monkeypatch.setattr(vlm_dynamic_inference, "load_weights", load)
 
     def get_model(provider, wrap_with_ddp, config=None, pg_collection=None):
         # Like training.get_model: the provider receives the config passed here.
@@ -627,15 +606,4 @@ def test_dynamic_server_builds_vlm_shards_with_local_parallel_sizes(
     assert global_config.tensor_model_parallel_size == 2
     assert global_config.expert_tensor_parallel_size == 2
     assert global_config.sequence_parallel
-    load.assert_called_once_with(
-        ddp_model=[model],
-        optimizer=None,
-        opt_param_scheduler=None,
-        strict=True,
-        tp_group=pg_collection.tp,
-        pp_group=pg_collection.pp,
-        dp_cp_group=pg_collection.dp_cp,
-        dp_group=pg_collection.dp,
-        expt_dp_group=pg_collection.expt_dp,
-        checkpoint_group=checkpoint_group,
-    )
+    load.assert_called_once_with([model], "checkpoint", step=None, process_group=checkpoint_group)

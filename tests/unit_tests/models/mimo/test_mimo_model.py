@@ -469,17 +469,6 @@ class TestMimoModel:
         )
         assert outputs.shape == (self.batch_size, self.seq_len, self.vocab_size)
 
-    def test_state_dict(self):
-        """Test state dict methods."""
-        mimo_model = self._make_avlm()
-        state_dict = mimo_model.state_dict()
-        assert len(state_dict) > 0
-        assert any(k.startswith("language_model.") for k in state_dict)
-        assert any(k.startswith("modality_submodules.") for k in state_dict)
-
-        checkpoint_dict = mimo_model.state_dict_for_save_checkpoint()
-        assert len(checkpoint_dict) > 0
-
     def test_pipeline_model_parallel_accepted(self):
         """Test that MimoModel accepts pipeline_model_parallel_size > 1."""
         lm_config_pp2 = TransformerConfig(

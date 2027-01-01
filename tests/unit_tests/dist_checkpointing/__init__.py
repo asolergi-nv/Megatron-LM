@@ -7,13 +7,6 @@ from shutil import rmtree
 from tempfile import TemporaryDirectory
 from typing import Optional, Union
 
-from tests.unit_tests.dist_checkpointing.utils import (
-    init_basic_mock_args,
-    init_checkpointing_mock_args,
-    initialize_gpt_model,
-    setup_model_and_optimizer,
-    setup_moe_model_and_optimizer,
-)
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -74,3 +67,39 @@ class TempNamedDir(TemporaryDirectory):
         raised = exc_type is not None
         if not raised:
             self.cleanup()
+
+
+def init_basic_mock_args(args, tp, pp, bf16=True):
+    args.data_parallel_random_init = False
+    args.virtual_pipeline_model_parallel_size = None
+    args.fp16 = False
+    args.bf16 = bf16
+    args.accumulate_allreduce_grads_in_fp32 = False
+    args.overlap_grad_reduce = False
+    args.overlap_param_gather_with_optimizer_step = False
+    args.fp8_param_gather = False
+    args.use_distributed_optimizer = True
+    args.ddp_bucket_size = None
+    args.check_for_nan_in_loss_and_grad = False
+    args.ddp_average_in_collective = False
+    args.tensor_model_parallel_size = tp
+    args.pipeline_model_parallel_size = pp
+    args.enable_ft_package = False
+    args.use_torch_fsdp2 = False
+    args.init_model_with_meta_device = False
+    return args
+
+
+def model_tensors(model):
+    """Use native coordinates in parity tests that copy weights without an optimizer."""
+    from megatron.core.checkpointing.dense import model_layout
+    from megatron.core.checkpointing.layout import checkpoint_view
+
+    weights, buffers = model_layout(model)
+    return {
+        **buffers,
+        **{
+            weight.name: checkpoint_view(param, param, weight.tp_rank, weight.tp_size)
+            for param, weight in weights.items()
+        },
+    }

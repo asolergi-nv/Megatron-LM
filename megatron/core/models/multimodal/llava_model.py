@@ -9,7 +9,6 @@ import torch
 
 from megatron.core import tensor_parallel
 from megatron.core.config_logger import has_config_logger_enabled, log_config_to_disk
-from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.models.gpt import GPTModel
@@ -587,23 +586,6 @@ class LLaVAModel(MegatronModule):
         if self.add_decoder:
             return self.language_model.shared_embedding_or_output_weight()
         return None
-
-    def sharded_state_dict(self, prefix: str = '', sharded_offsets: tuple = (), metadata=None):
-        """Build a sharded state dict, optionally targeting an LLM-only checkpoint."""
-        sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
-
-        if self._allow_llm_only_checkpoint and (metadata or {}).get(
-            'load_from_llm_only_checkpoint', False
-        ):
-            multimodal_prefixes = tuple(
-                f'{prefix}{module_name}.' for module_name in ('vision_model', 'vision_projection')
-            )
-            for key in list(sharded_state_dict):
-                if key.startswith(multimodal_prefixes):
-                    del sharded_state_dict[key]
-            apply_prefix_mapping(sharded_state_dict, {f'{prefix}language_model.': prefix})
-
-        return sharded_state_dict
 
     def set_input_tensor(self, input_tensor) -> None:
         """Set model chunk input tensor."""

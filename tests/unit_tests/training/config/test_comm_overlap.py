@@ -820,9 +820,9 @@ def test_layerwise_gather_defaults_require_gradient_overlap(
     assert optimizer.overlap_param_gather is expected_gather
     if gather_override is True and not grad_overlap:
         with pytest.raises(AssertionError, match="overlap-grad-reduce"):
-            optimizer.validate_run(ddp_config=ddp, use_torch_fsdp2=False, ckpt_format="torch_dist")
+            optimizer.validate_run(ddp_config=ddp, use_torch_fsdp2=False)
     else:
-        optimizer.validate_run(ddp_config=ddp, use_torch_fsdp2=False, ckpt_format="torch_dist")
+        optimizer.validate_run(ddp_config=ddp, use_torch_fsdp2=False)
 
 
 @pytest.mark.parametrize(

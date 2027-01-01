@@ -38,8 +38,6 @@ class DistillationConfig:
     serialized configs can then rebuild the teacher without the original CLI namespace.
     """
 
-    teacher_ckpt_format: str | None = None
-    """Checkpoint format of the teacher, if different from the student's."""
 
     loss: dict[str, Any] = field(default_factory=dict)
     """Keyword arguments for ModelOpt's ``modelopt.torch.distill.plugins.megatron.DistillationConfig``

@@ -93,39 +93,6 @@ def test_recipe_is_the_bridge_sft_setup_on_native_configs(hf_checkpoint_dir):
     cfg.validate()
 
 
-def test_recipe_finetunes_from_the_pretrained_checkpoint_once_then_resumes(
-    hf_checkpoint_dir, tmp_path
-):
-    from megatron.bridge.models.gemma.recipes.gb200.diffusion_gemma import (
-        diffusion_gemma_26b_sft_config,
-    )
-    from megatron.training.checkpointing import (
-        get_checkpoint_tracker_filename,
-        read_metadata,
-        resolve_checkpoint_load_dir,
-    )
-
-    cfg = diffusion_gemma_26b_sft_config(hf_checkpoint_dir)
-    run_dir, pretrained_dir = tmp_path / "run", tmp_path / "pretrained"
-    run_dir.mkdir()
-    pretrained_dir.mkdir()
-    cfg.checkpoint.load = cfg.checkpoint.save = str(run_dir)
-    cfg.checkpoint.pretrained_checkpoint = str(pretrained_dir)
-    (pretrained_dir / "latest_checkpointed_iteration.txt").write_text("release")
-
-    # First launch: the run has no checkpoint, so the pretrained weights load as a finetune.
-    assert resolve_checkpoint_load_dir(cfg.checkpoint) == (str(pretrained_dir), True)
-
-    # Restart after saving iteration 100: the run's own checkpoint loads, and without the recipe
-    # forcing finetune, its iteration and optimizer state are restored.
-    tracker = get_checkpoint_tracker_filename(str(run_dir))
-    with open(tracker, "w") as f:
-        f.write("100")
-    assert resolve_checkpoint_load_dir(cfg.checkpoint) == (str(run_dir), False)
-    assert not cfg.checkpoint.finetune
-    assert read_metadata(tracker) == (100, False)
-
-
 def test_data_recipe_uses_synthetic_examples_without_train_files():
     from megatron.bridge.models.gemma.recipes.gb200.diffusion_gemma import (
         diffusion_gemma_data_config,

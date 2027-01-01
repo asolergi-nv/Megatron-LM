@@ -4,10 +4,10 @@ import os
 import sys
 from argparse import Namespace
 
-from megatron.training.global_vars import get_run_config
-import torch
-
 import pretrain_t5
+import torch
+from pretrain_t5 import model_provider
+
 from megatron.core.inference.engines import AbstractEngine, StaticInferenceEngine
 from megatron.core.inference.inference_request import InferenceRequest
 from megatron.core.inference.model_inference_wrappers.inference_wrapper_config import (
@@ -21,7 +21,7 @@ from megatron.core.inference.text_generation_controllers.encoder_decoder_text_ge
     EncoderDecoderTextGenerationController,
 )
 from megatron.core.transformer.module import MegatronModule
-from pretrain_t5 import model_provider
+from megatron.training.global_vars import get_run_config
 
 sys.path.append(
     os.path.abspath(os.path.join(os.path.dirname(__file__), os.path.pardir, os.path.pardir))
@@ -31,7 +31,8 @@ from typing import List
 
 from megatron.core import mpu
 from megatron.training import get_args, get_model, get_tokenizer
-from megatron.training.checkpointing import load_checkpoint
+from megatron.training.checkpointing import load_weights
+from megatron.training.global_vars import get_run_config
 from megatron.training.initialize import initialize_megatron
 
 
@@ -115,7 +116,7 @@ def main():
 
     # Set up model and load checkpoint
     model = get_model(model_provider, wrap_with_ddp=False)
-    load_checkpoint(model, None, None)
+    load_weights(model, get_run_config().checkpoint.load)
     model = model[0]
 
     args = get_args()

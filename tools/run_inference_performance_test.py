@@ -37,7 +37,6 @@ from typing import List
 from megatron.core import mpu
 from megatron.training import get_args, get_model, get_tokenizer
 from megatron.training.arguments import parse_and_validate_args
-from megatron.training.checkpointing import load_checkpoint
 from megatron.training.global_vars import set_run_config
 from megatron.training.initialize import initialize_megatron
 

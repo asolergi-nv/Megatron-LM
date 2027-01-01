@@ -222,7 +222,6 @@ def test_training_then_export_keeps_v2_weights_sharded(tmp_path, record_property
                 clip_grad=0.0,
             ),
             models,
-            use_gloo_process_groups=False,
         )
         cached_sharded_tasks = bridge._model_bridge.build_conversion_tasks(
             bridge.hf_pretrained, models

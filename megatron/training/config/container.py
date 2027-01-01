@@ -30,11 +30,7 @@ from megatron.core.distributed.torch_fully_sharded_data_parallel_config import (
     TorchFullyShardedDataParallelConfig,
 )
 from megatron.core.msc_utils import maybe_msc
-from megatron.core.num_microbatches_calculator import (
-    StepBatchsizeNumMicroBatchesCalculator,
-    get_current_global_batch_size,
-    update_num_microbatches,
-)
+from megatron.core.num_microbatches_calculator import StepBatchsizeNumMicroBatchesCalculator
 from megatron.core.optimizer import OptimizerConfig
 from megatron.core.rerun_state_machine import RerunStateMachine
 from megatron.core.tensor_parallel.gtp_parallel_layout import GTPParallelLayout
@@ -591,8 +587,6 @@ class PretrainConfigContainer(ConfigContainerBase):
         if isinstance(self.model, ModelConfig) and self.model.peft is not None:
             if self.checkpoint.pretrained_checkpoint is None:
                 raise ValueError("PEFT requires checkpoint.pretrained_checkpoint for the frozen base")
-            if self.checkpoint.ckpt_format != "torch_dist":
-                raise ValueError("Native PEFT currently supports torch_dist checkpoints")
             if self.checkpoint.finetune:
                 raise ValueError(
                     "PEFT loads the base with weights-only semantics; "
@@ -698,7 +692,6 @@ class PretrainConfigContainer(ConfigContainerBase):
         effective_optim.validate_run(
             ddp_config=effective.ddp,
             use_torch_fsdp2=isinstance(self.ddp, TorchFullyShardedDataParallelConfig),
-            ckpt_format=self.checkpoint.ckpt_format,
         )
         effective_optim.validate_model(
             moe_single_grouped_weight=transformer.moe_single_grouped_weight,
@@ -739,13 +732,9 @@ class PretrainConfigContainer(ConfigContainerBase):
                 "step_batch_size_schedule or decrease_batch_size_if_needed)."
             )
         if offline_kd_cfg.teacher_save is not None:
-            # Logits are flushed with each checkpoint save, and resuming reads progress from save.
             if self.checkpoint.save is None:
                 raise ValueError("teacher_save requires checkpoint.save.")
-            if not self.checkpoint.async_save or not self.checkpoint.use_persistent_ckpt_worker:
-                raise ValueError(
-                    "teacher_save requires checkpoint.async_save and use_persistent_ckpt_worker."
-                )
+            raise ValueError("Offline teacher export requires a logits writer, unavailable with native DCP")
         elif self.distillation is not None:
             raise ValueError("student_load cannot be combined with online ModelOpt distillation.")
         if self.data.dataset is None:
@@ -761,10 +750,10 @@ class PretrainConfigContainer(ConfigContainerBase):
                 or transformer.gtp_weight_remat_size > 1 or transformer.mtp_num_layers
             ):
                 raise ValueError("Native checkpoints currently support dense FP32/BF16 GPT only")
-            if checkpoint.ckpt_format != "dcp":
-                raise ValueError("Persistent training checkpoints require native DCP")
             if isinstance(self.ddp, TorchFullyShardedDataParallelConfig) or self.ddp.use_megatron_fsdp:
                 raise ValueError("Native DCP does not yet support FSDP")
+            if getattr(self.model, "peft", None) is not None:
+                raise ValueError("Native DCP does not yet support adapter checkpoints")
             if self.builds_optimizer() and (
                 self.optimizer.optimizer != "adam" or not self.optimizer.use_distributed_optimizer
             ):
@@ -1500,7 +1489,3 @@ class InferenceConfigContainer(ConfigContainerBase):
 
     def _finalize(self) -> None:
         super()._finalize()
-        if self.checkpoint.ckpt_convert_format is not None:
-            # A conversion run (the checkpoint converters bootstrap through this container) exits
-            # instead of loading random weights, as validate_args derives it.
-            self.checkpoint.exit_on_missing_checkpoint = True

@@ -618,7 +618,6 @@ class TestHybridMoEModel:
         # The following args would be set in the user's nano v3 config.
         args.attention_backend = AttnBackend.flash
         args.bf16 = True
-        args.ckpt_format = 'torch_dist'
         args.cross_entropy_loss_fusion = True
         args.cuda_graph_impl = "none"
         args.embedding_init_method_std = 0.014

@@ -61,8 +61,8 @@ from megatron.post_training.model_config import (
 )
 from megatron.training import get_args
 from megatron.training.arguments import parse_and_validate_args
-from megatron.training.checkpointing import load_checkpoint
-from megatron.training.global_vars import set_run_config
+from megatron.training.checkpointing import load_weights
+from megatron.training.global_vars import get_run_config, set_run_config
 from megatron.training.initialize import initialize_megatron
 from megatron.training.utils import print_rank_0
 
@@ -292,7 +292,7 @@ if __name__ == "__main__":
     model = build_inference_models(cfg, device="cpu")
 
     if cfg.checkpoint.load is not None and Path(cfg.checkpoint.load).is_dir():
-        load_checkpoint(model, None, None)
+        load_weights(model, get_run_config().checkpoint.load)
     else:
         raise ValueError(f"Invalid load checkpoint directory: {cfg.checkpoint.load}")
 

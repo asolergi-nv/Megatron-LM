@@ -315,8 +315,7 @@ class LogitsSaverHooks:
         #
         # Must be a Manager-backed proxy, not a raw mp.Event(): the async
         # checkpoint request is handed off via Queue.put() to an already
-        # -running PersistentAsyncCaller worker
-        # (megatron/core/dist_checkpointing/strategies/async_utils.py), not
+        # -running worker instead of being
         # inherited at Process.start() time. Raw multiprocessing
         # Event/Lock/Condition objects can only be shared by inheritance and
         # raise "Condition objects should only be shared between processes
@@ -931,8 +930,7 @@ class LogitsSaverHooks:
 
         *failure_event*, when provided, is set before any exception here
         is re-raised. The persistent async worker's own completion queue
-        only ever reports "done", never "failed" (see ``async_loop`` in
-        ``megatron.core.dist_checkpointing.strategies.async_utils``), so an
+        only reports completion. An
         uncaught exception here silently kills this worker process with no
         signal back to the main training process -- future writes (both
         logits *and* regular checkpoints, which share this same per-rank

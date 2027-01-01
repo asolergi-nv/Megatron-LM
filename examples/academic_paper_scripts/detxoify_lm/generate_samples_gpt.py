@@ -24,7 +24,7 @@ from megatron.core.transformer.spec_utils import import_module
 from megatron.training import get_args, get_model, get_tokenizer, print_rank_0
 from megatron.training.argument_utils import inference_cfg_container_from_args
 from megatron.training.arguments import core_transformer_config_from_args, parse_and_validate_args
-from megatron.training.checkpointing import load_checkpoint
+from megatron.training.checkpointing import load_weights
 from megatron.training.global_vars import get_run_config, set_run_config
 from megatron.training.initialize import initialize_megatron
 
@@ -253,7 +253,7 @@ def main():
     args = get_args()
 
     if args.load is not None:
-        _ = load_checkpoint(model, None, None)
+        load_weights(model, args.load)
     model = model[0]
 
     # Generate samples.

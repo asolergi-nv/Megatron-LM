@@ -4,14 +4,13 @@
 
 import inspect
 from functools import lru_cache
-from typing import Any, Optional, Tuple
+from typing import Any, Optional
 
 import torch
 from torch.autograd import Variable
 from torch.nn.parameter import Parameter
 
 from megatron.core import parallel_state
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.layer_interface import (
     AuxInputs,
@@ -20,11 +19,6 @@ from megatron.core.transformer.layer_interface import (
     LayerOutput,
 )
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.transformer.utils import (
-    ensure_metadata_has_dp_cp_group,
-    make_sharded_tensors_for_checkpoint,
-    sharded_state_dict_default,
-)
 
 _FLOAT_TYPES = (torch.FloatTensor, torch.cuda.FloatTensor)
 _HALF_TYPES = (torch.HalfTensor, torch.cuda.HalfTensor)
@@ -175,67 +169,6 @@ class MegatronModule(torch.nn.Module):
         that cache values derived from parameters can override this method; the refit
         receiver calls it after all parameter and buffer transfers have completed.
         """
-
-    def state_dict_for_save_checkpoint(self, prefix: str = '', keep_vars: bool = False):
-        """Override state dict for saving checkpoints Use this function to override the
-        state dict for saving checkpoints.
-
-        Args:
-            prefix (str, optional): _description_. Defaults to ''.
-            keep_vars (bool, optional): _description_. Defaults to False.
-
-        Returns:
-            _type_: _description_
-        """
-
-        return self.state_dict(prefix=prefix, keep_vars=keep_vars)
-
-    def sharded_state_dict(
-        self,
-        prefix: str = '',
-        sharded_offsets: Tuple[Tuple[int, int, int], ...] = (),
-        metadata: Optional[dict] = None,
-    ) -> ShardedStateDict:
-        """Default implementation for sharded state dict for distributed checkpointing.
-
-        General definition of sharded_state_dict simply calls `sharded_state_dict_default`
-        (which call sharded_state_dict method if possible or a default implementation otherwise)
-        recursively on all submodules.
-
-        Args:
-            prefix (str): prefix for the state dict keys
-            sharded_offsets (Tuple[Tuple[int, int, int]], optional): sharding already
-                applied (e.g. PP related) by sup-modules. Passed along to ShardedTensor
-            metadata (dict, optional): metadata passed recursively to sharded_state_dict methods
-
-        Returns:
-            dict: dictionary of state dict keys mapped to ShardedTensors
-        """
-        sharded_state_dict = {}
-        # Save parameters
-        self._save_to_state_dict(sharded_state_dict, '', keep_vars=True)
-        if not hasattr(self, 'tp_group'):
-            # some model interface hasn't updated for m4, fallback needed
-            tp_group = parallel_state.get_tensor_model_parallel_group()
-        else:
-            tp_group = self.tp_group
-        # Guard for cases metadata is not provided
-        metadata = ensure_metadata_has_dp_cp_group(metadata)
-        sharded_state_dict = make_sharded_tensors_for_checkpoint(
-            sharded_state_dict,
-            prefix,
-            sharded_offsets=sharded_offsets,
-            tp_group=tp_group,
-            dp_cp_group=metadata['dp_cp_group'],
-        )
-        # Recurse into submodules
-        for name, module in self.named_children():
-            sharded_state_dict.update(
-                sharded_state_dict_default(
-                    module, f'{prefix}{name}.', sharded_offsets, metadata, tp_group=tp_group
-                )
-            )
-        return sharded_state_dict
 
     def set_is_first_microbatch(self):
         """Set the is_first_microbatch flag when Transformer Engine quantization is active.
@@ -504,14 +437,6 @@ class Float16Module(MegatronModule):
         self, destination=None, prefix='', keep_vars=False
     ):  # pylint: disable=missing-function-docstring
         return self.module.state_dict(destination=destination, prefix=prefix, keep_vars=keep_vars)
-
-    def state_dict_for_save_checkpoint(self, prefix='', keep_vars=False):
-        """Retrieve state_dict from the module being wrapped."""
-        return self.module.state_dict_for_save_checkpoint(prefix=prefix, keep_vars=keep_vars)
-
-    def sharded_state_dict(self, prefix='', *args, **kwargs):
-        """Retrieve sharded_state_dict from the module being wrapped."""
-        return self.module.sharded_state_dict(prefix, *args, **kwargs)
 
     def load_state_dict(
         self, state_dict, strict=True

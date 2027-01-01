@@ -211,7 +211,7 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         self.ddp_config = ddp_config
 
         # Importing experts at module load creates a cycle through pipeline schedules
-        # and fsdp_dtensor_checkpoint, which then incorrectly marks MFSDP unavailable.
+        # that prevents MFSDP initialization.
         from megatron.core.transformer.moe.experts import SequentialMLP, TEGroupedMLP
 
         log_single_rank(

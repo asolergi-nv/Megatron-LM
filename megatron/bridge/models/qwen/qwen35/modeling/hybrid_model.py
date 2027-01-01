@@ -29,7 +29,6 @@ from megatron.bridge.models.qwen.qwen3.modeling.transformer_layer import (
     Qwen3VLRotaryTransformerLayer,
 )
 from megatron.bridge.models.qwen.qwen35.modeling.hybrid import qwen35_hybrid_stack_spec
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.models.hybrid.hybrid_model import HybridModel
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
@@ -111,24 +110,6 @@ class Qwen35VLHybridLanguageModel(HybridModel):
 
         if self.mtp_process:
             self.mtp.register_forward_pre_hook(self._mtp_token_embedding_inputs, with_kwargs=True)
-
-    def tie_embeddings_and_output_weights_state_dict(
-        self,
-        sharded_state_dict: ShardedStateDict,
-        output_layer_weight_key: str,
-        first_stage_word_emb_key: str,
-        metadata: dict | None = None,
-    ) -> None:
-        """Store tied MTP weights only in the embedding entry on the last stage."""
-        if self.mtp_process and not self.pre_process:
-            sharded_state_dict.pop(output_layer_weight_key, None)
-
-        super().tie_embeddings_and_output_weights_state_dict(
-            sharded_state_dict,
-            output_layer_weight_key,
-            first_stage_word_emb_key,
-            metadata if metadata is not None else {},
-        )
 
     @staticmethod
     def _mtp_token_embedding_inputs(

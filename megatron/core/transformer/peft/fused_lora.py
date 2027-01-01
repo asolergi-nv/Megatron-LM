@@ -25,10 +25,6 @@ from typing import Any, Optional
 import torch
 from torch import nn
 
-from megatron.core.dist_checkpointing.mapping import LocalNonpersistentObject
-from megatron.core.transformer.utils import make_sharded_object_for_checkpoint
-from megatron.core.utils import get_pg_rank
-
 from .adapters import ParallelLinearAdapter
 from .lora import LoRALinear
 
@@ -82,28 +78,6 @@ class TEFusedLoRALinear(LoRALinear):
         """Keep quantizer history but never a second copy of the aliased weights."""
         result = super().state_dict(destination=destination, prefix=prefix, keep_vars=keep_vars)
         result[f"{prefix}adapter._fused_extra_state"] = self._get_fused_state()
-        return result
-
-    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-        """Checkpoint fused runtime history with the containing layer's offsets."""
-        result = super().sharded_state_dict(prefix, sharded_offsets, metadata)
-        key = f"{prefix}adapter._fused_extra_state"
-        config = getattr(self.to_wrap, "config", None)
-        if hasattr(config, "fp8") and (
-            config.fp8 is None or config.fp8_recipe in ("tensorwise", "mxfp8", "blockwise")
-        ):
-            result[key] = LocalNonpersistentObject(self._get_fused_state())
-            return result
-        result[key] = make_sharded_object_for_checkpoint(
-            self._get_fused_state(),
-            key,
-            sharded_offsets,
-            replica_id=(
-                0,
-                get_pg_rank(self.pg_collection.tp),
-                get_pg_rank(self.pg_collection.dp_cp),
-            ),
-        )
         return result
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):

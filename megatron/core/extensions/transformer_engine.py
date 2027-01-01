@@ -24,8 +24,6 @@ from torch.nn.parameter import Parameter
 from typing_extensions import override
 
 from megatron.core.activation_policy.recompute.checkpointing import activation_recompute_context
-from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedStateDict
-from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.enums import Fp4Recipe, Fp8Recipe
 from megatron.core.extensions.te_quantization import get_cached_custom_recipe
 from megatron.core.model_parallel_config import ModelParallelConfig
@@ -73,9 +71,7 @@ from megatron.core.transformer.module import is_first_microbatch_tracked
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import (
     check_te_flash_attention_4_window,
-    ensure_metadata_has_dp_cp_group,
     is_layer_window_attention,
-    make_sharded_tensors_for_checkpoint,
 )
 from megatron.core.typed_torch import copy_signature
 from megatron.core.utils import (
@@ -2002,24 +1998,6 @@ class TELinear(te.pytorch.Linear):
             return out
         return out, None
 
-    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-        """Replicate cross TP/DP."""
-
-        # Provide the dist-ckpt support when TELinear is directly used
-        # It can only happen with duplicated parallel mode
-        assert (
-            self.parallel_mode is None
-        ), "TELinear sharded_state_dict can only be used with duplicated parallel mode"
-        state_dict = self.state_dict(prefix="", keep_vars=True)
-        return make_sharded_tensors_for_checkpoint(
-            state_dict,
-            prefix,
-            None,
-            sharded_offsets,
-            tp_group=self._tp_group,
-            dp_cp_group=metadata["dp_cp_group"],
-        )
-
     def backward_dw(self):
         """Compute weight gradients during the backward pass if delay_wgrad_compute is enabled."""
         if self.config.delay_wgrad_compute:
@@ -2273,19 +2251,6 @@ class TELayerNormColumnParallelLinear(te.pytorch.LayerNormLinear):
             return out
         return out, None
 
-    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-        """Sharding along axis 0, bias sharded"""
-        metadata = ensure_metadata_has_dp_cp_group(metadata)
-        state_dict = self.state_dict(prefix="", keep_vars=True)
-        return make_sharded_tensors_for_checkpoint(
-            state_dict,
-            prefix,
-            {"weight": 0, "bias": 0},
-            sharded_offsets,
-            tp_group=self._tp_group,
-            dp_cp_group=metadata["dp_cp_group"],
-        )
-
     @override
     def extra_repr(self) -> str:
         """Extra context to add to the module's string representation."""
@@ -2408,18 +2373,6 @@ class TEColumnParallelLinear(TELinear):
                 or config.expert_gtp_weight_remat_size != config.gtp_weight_remat_size
             )
             _set_expert_parameter_attributes(self, "column", use_expert_pgs)
-
-    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-        """Sharding along axis 0, bias sharded"""
-        state_dict = self.state_dict(prefix="", keep_vars=True)
-        return make_sharded_tensors_for_checkpoint(
-            state_dict,
-            prefix,
-            {"weight": 0, "bias": 0},
-            sharded_offsets,
-            tp_group=self._tp_group,
-            dp_cp_group=metadata["dp_cp_group"],
-        )
 
     @override
     def extra_repr(self) -> str:
@@ -2689,18 +2642,6 @@ class TERowParallelLinear(TELinear):
                 or config.expert_gtp_weight_remat_size != config.gtp_weight_remat_size
             )
             _set_expert_parameter_attributes(self, "row", use_expert_pgs)
-
-    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-        """Sharding along axis 1, bias not sharded"""
-        state_dict = self.state_dict(prefix="", keep_vars=True)
-        return make_sharded_tensors_for_checkpoint(
-            state_dict,
-            prefix,
-            {"weight": 1},
-            sharded_offsets,
-            tp_group=self._tp_group,
-            dp_cp_group=metadata["dp_cp_group"],
-        )
 
     @override
     def extra_repr(self) -> str:
@@ -3331,27 +3272,6 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
 
         return core_attn_out
 
-    def sharded_state_dict(
-        self,
-        prefix: str = '',
-        sharded_offsets: Tuple[Tuple[int, int, int]] = (),
-        metadata: Optional[dict] = None,
-    ) -> ShardedStateDict:
-        """Sharded state dict for the learnable softmax offset parameter"""
-        if self.config.softmax_type == "learnable":
-            state_dict = self.state_dict(prefix="", keep_vars=True)
-        else:
-            state_dict = {}
-        return make_sharded_tensors_for_checkpoint(
-            state_dict,
-            prefix,
-            {'softmax_offset': 0},
-            sharded_offsets,
-            tp_group=self._tp_group,
-            dp_cp_group=metadata["dp_cp_group"],
-        )
-
-
 if HAVE_TE and is_te_min_version("1.9.0.dev0"):
 
     _TE_GROUPED_LINEAR_SUPPORTS_GROUPED_TENSOR = (
@@ -3841,94 +3761,6 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
                 extra_states.append(self._encode_extra_state(tmp_state))
             return extra_states
 
-        def _sharded_state_dict_grouped(
-            self, tp_axis_map, prefix="", sharded_offsets=(), metadata=None
-        ):
-            """
-            prefix should be module_name to make keys identical to sequetial ones.
-            """
-            singleton_local_shards = (metadata or {}).get('singleton_local_shards', False)
-            checkpoint_gemms = self.num_gemms - self.num_virtual_experts
-            sharded_state_dict = {}
-            full_state_dict = self.state_dict(prefix="", keep_vars=True)
-            grouped_split_cache = {}
-
-            def get_gemm_tensor(param_name: str, gemm_idx: int) -> torch.Tensor:
-                indexed_name = f"{param_name}{gemm_idx}"
-                if indexed_name in full_state_dict:
-                    return full_state_dict[indexed_name]
-                if param_name not in full_state_dict:
-                    raise KeyError(indexed_name)
-                if param_name not in grouped_split_cache:
-                    grouped_split_cache[param_name] = self._split_grouped_checkpoint_tensor(
-                        full_state_dict[param_name], param_name
-                    )
-                grouped_splits = grouped_split_cache[param_name]
-                return grouped_splits[gemm_idx]
-
-            num_global_experts = get_pg_size(self._pg_collection.ep) * checkpoint_gemms
-            local_expert_indices_offset = get_pg_rank(self._pg_collection.ep) * checkpoint_gemms
-            ep_axis = len(sharded_offsets)
-            extra_states = self._split_extra_state(full_state_dict["_extra_state"])
-            for gemm_idx in range(checkpoint_gemms):
-                global_expert_idx = local_expert_indices_offset + gemm_idx
-                state_dict = {
-                    f"{gemm_idx}.weight": get_gemm_tensor("weight", gemm_idx),
-                    f"{gemm_idx}._extra_state": extra_states[gemm_idx],
-                }
-                if self.use_bias:
-                    state_dict[f"{gemm_idx}.bias"] = get_gemm_tensor("bias", gemm_idx)
-                if singleton_local_shards:
-                    expert_prefix = f"{global_expert_idx}.{prefix}"
-                    new_sharded_offsets = sharded_offsets
-                else:
-                    expert_prefix = prefix
-                    new_sharded_offsets = (
-                        *sharded_offsets,
-                        (ep_axis, global_expert_idx, num_global_experts),
-                    )
-                sub_sd = make_sharded_tensors_for_checkpoint(
-                    state_dict,
-                    '',
-                    tp_axis_map,
-                    new_sharded_offsets,
-                    tp_group=self._tp_group,
-                    dp_cp_group=metadata["dp_cp_group"],
-                )
-                # Remove expert layers indexing from sharded keys
-                replace_prefix_for_sharding(sub_sd, f"{gemm_idx}.", expert_prefix)
-                sharded_state_dict.update(
-                    {
-                        f"{prefix}_extra_state{'' if gemm_idx == 0 else gemm_idx}": sub_sd[
-                            f"{gemm_idx}._extra_state"
-                        ]
-                    }
-                )
-                # Empty local shards (e.g. GTP whole_matrix) are omitted from sub_sd.
-                if f"{gemm_idx}.weight" in sub_sd:
-                    sharded_state_dict[f"{prefix}weight{gemm_idx}"] = sub_sd[f"{gemm_idx}.weight"]
-                if self.use_bias:
-                    sharded_state_dict[f"{prefix}bias{gemm_idx}"] = sub_sd[f"{gemm_idx}.bias"]
-            # Set the expert-DP replica_id, picking the group by what EGTP_remat does to each entry:
-            #   - _extra_state ShardedObject: REPLICATED across EGTP_remat → need distinct ids
-            #     to avoid duplicate-writer collisions → use the full ``expt_dp_gtp_remat``.
-            #   - weight ShardedTensor: SHARDED across EGTP_remat (distinct) → not replicas →
-            #     elect the writer over the replicate group ``expt_dp``.
-            # EGTP_remat=1: the two groups coincide, so this is a no-op.
-            for k, sh_ten in sharded_state_dict.items():
-                replica_id = sh_ten.replica_id
-                assert (
-                    len(replica_id) == 3
-                ), f"Expected replica_id for {k} to be in (PP, TP, DP) format, got: {replica_id}"
-                if getattr(sh_ten, "is_data_parallel_fully_shard", False):
-                    edp_replica_id = 0
-                elif isinstance(sh_ten, ShardedObject):
-                    edp_replica_id = get_pg_rank(self._pg_collection.expt_dp_gtp_remat)
-                else:
-                    edp_replica_id = get_pg_rank(self._pg_collection.expt_dp)
-                sh_ten.replica_id = (*replica_id[:2], edp_replica_id)
-            return sharded_state_dict
-
         def backward_dw(self):
             """
             Compute weight gradients during the backward pass
@@ -3990,18 +3822,6 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
                 name=name,
             )
 
-        def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-            """
-            For each gemm, sharding along axis 0, bias sharded.
-            Assume sharded_offsets[-1] is the expert parallel offset.
-            """
-            tp_axis_map = {}
-            for gemm_idx in range(self.num_gemms):
-                tp_axis_map.update({f"{gemm_idx}.weight": 0, f"{gemm_idx}.bias": 0})
-            return super()._sharded_state_dict_grouped(
-                tp_axis_map, prefix, sharded_offsets, metadata
-            )
-
     class TERowParallelGroupedLinear(TEGroupedLinear):
         """
         Wrapper for the Transformer-Engine's `GroupedLinear` layer but specialized
@@ -4042,16 +3862,6 @@ if HAVE_TE and is_te_min_version("1.9.0.dev0"):
                 tp_comm_buffer_name=tp_comm_buffer_name,
                 pg_collection=pg_collection,
                 name=name,
-            )
-
-        def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-            """
-            For each gemm, sharding along axis 1, bias not sharded.
-            Assume sharded_offsets[-1] is the expert parallel offset.
-            """
-            tp_axis_map = {f"{gemm_idx}.weight": 1 for gemm_idx in range(self.num_gemms)}
-            return super()._sharded_state_dict_grouped(
-                tp_axis_map, prefix, sharded_offsets, metadata
             )
 
 else:

@@ -8,7 +8,6 @@ import transformer_engine as te
 
 import megatron.core.models.hybrid.hybrid_block as hybrid_block_module
 import megatron.core.transformer.utils as transformer_utils
-from megatron.core.dist_checkpointing.mapping import ShardedTensor
 from megatron.core.extensions.transformer_engine import TEDotProductAttention
 from megatron.core.inference.config import MambaInferenceStateConfig
 from megatron.core.models.hybrid.fine_grained_callables import build_hybrid_stack_callables
@@ -78,38 +77,6 @@ def _stack_layer_kwargs(layer_pattern: str, config) -> dict:
     if pattern.has_groups:
         kwargs["schedule_group_sizes"] = pattern.schedule_group_sizes
     return kwargs
-
-
-@pytest.mark.parametrize("pp_layer_offset", [0, 5])
-def test_shortcut_checkpoint_keys_preserve_physical_layer_offsets(pp_layer_offset):
-    """Collapsed shortcut pairs must not renumber following layers or truncate saving."""
-
-    class CheckpointLayer(torch.nn.Module):
-        def __init__(self, layer_number):
-            super().__init__()
-            self.layer_number = layer_number
-            self.weight = torch.nn.Parameter(torch.ones(1))
-
-        def sharded_state_dict(self, prefix, sharded_offsets, metadata):
-            key = f'{prefix}weight'
-            return {key: ShardedTensor.from_rank_offsets(key, self.weight)}
-
-    # Two shortcut pairs followed by a normal layer: five physical layers become
-    # three executable modules, whose storage positions remain 0, 2, and 4.
-    block = HybridStack.__new__(HybridStack)
-    torch.nn.Module.__init__(block)
-    block.layers = torch.nn.ModuleList(
-        [CheckpointLayer(pp_layer_offset + index + 1) for index in (0, 2, 4)]
-    )
-    block.layer_config_list = [object() for _ in range(5)]
-    block._execution_layer_indices = [0, 2, 4]
-    block._has_custom_layers = False
-
-    sharded_state_dict = block.sharded_state_dict(prefix='decoder.')
-    assert set(sharded_state_dict) == {f'decoder.layers.{index}.weight' for index in range(3)}
-    assert [value.key for value in sharded_state_dict.values()] == [
-        f'decoder.layers.{pp_layer_offset + index}.weight' for index in (0, 2, 4)
-    ]
 
 
 def test_wide_residual_spec_preserves_unmodified_stack_submodules():
@@ -1629,68 +1596,6 @@ class TestHybridBlock:
                 schedule_group_sizes=schedule_group_sizes,
                 pg_collection=self.get_pg_collection(),
             )
-
-    @pytest.mark.parametrize("stack_spec", [hybrid_stack_spec, hybrid_inference_stack_spec])
-    @pytest.mark.parametrize("grouped_pattern", ["[*-]", "M[*-]", "[M*-]", "[**-]"])
-    @pytest.mark.parametrize("pp_layer_offset", [0, 3])
-    def test_group_sharded_state_dict_keeps_ungrouped_keys(
-        self, stack_spec, grouped_pattern, pp_layer_offset
-    ):
-        """Bracketed and unbracketed stacks publish the same physical checkpoint keys."""
-
-        def sharded_keys(layer_pattern):
-            transformer_config = TransformerConfig(
-                hidden_size=256,
-                num_layers=pp_layer_offset + _num_physical_layers(layer_pattern),
-                num_attention_heads=4,
-                use_cpu_initialization=True,
-            )
-            block = HybridStack(
-                transformer_config,
-                stack_spec.submodules,
-                **_stack_layer_kwargs(layer_pattern, transformer_config),
-                pp_layer_offset=pp_layer_offset,
-                pg_collection=self.get_pg_collection(),
-            )
-            sharded_state_dict = block.sharded_state_dict(prefix="decoder.")
-            return {value.key for value in sharded_state_dict.values() if hasattr(value, "key")}
-
-        ungrouped_pattern = grouped_pattern.replace("[", "").replace("]", "")
-        grouped_keys = sharded_keys(grouped_pattern)
-
-        assert grouped_keys == sharded_keys(ungrouped_pattern)
-        attention_idx = pp_layer_offset + ungrouped_pattern.index("*")
-        mlp_idx = pp_layer_offset + ungrouped_pattern.index("-")
-        assert f"decoder.layers.{attention_idx}.self_attention.linear_qkv.weight" in grouped_keys
-        assert f"decoder.layers.{mlp_idx}.mlp.linear_fc1.weight" in grouped_keys
-        assert "decoder.final_norm.weight" in grouped_keys
-
-    @pytest.mark.parametrize("pp_layer_offset", [0, 5])
-    def test_sharded_state_dict_keeps_historical_keys(self, pp_layer_offset):
-        """Direct callers retain physical layer indices and the historical final norm key."""
-        layer_pattern = "*-"
-        transformer_config = TransformerConfig(
-            hidden_size=256,
-            num_layers=pp_layer_offset + _num_physical_layers(layer_pattern),
-            num_attention_heads=4,
-            use_cpu_initialization=True,
-        )
-        layer_config_list = validate_segment_layers(layer_pattern, transformer_config)
-        block = HybridStack(
-            transformer_config,
-            hybrid_stack_spec.submodules,
-            layer_config_list=layer_config_list,
-            pp_layer_offset=pp_layer_offset,
-            pg_collection=self.get_pg_collection(),
-        )
-
-        sharded_state_dict = block.sharded_state_dict(prefix="decoder.")
-        sharded_keys = {value.key for value in sharded_state_dict.values() if hasattr(value, "key")}
-
-        assert "decoder.final_norm.weight" in sharded_keys
-        assert "decoder.final_layernorm.weight" not in sharded_keys
-        assert f"decoder.layers.{pp_layer_offset}.self_attention.linear_qkv.weight" in sharded_keys
-        assert f"decoder.layers.{pp_layer_offset + 1}.mlp.linear_fc1.weight" in sharded_keys
 
     def test_group_forward_matches_equivalent_flat_layers(self):
         """Brackets preserve state-dict keys and eager forward outputs."""

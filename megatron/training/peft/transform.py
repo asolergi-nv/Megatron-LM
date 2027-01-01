@@ -17,7 +17,6 @@ from megatron.core.transformer.peft.lora import (
     LoRALinear,
     LoRALinearSplitFC1UpGate,
     LoRALinearSplitQKV,
-    ModuleDict,
 )
 from megatron.core.transformer.peft.shared_outer import SharedOuterGroupedExpertAdapter
 from megatron.core.transformer.peft.utils import (
@@ -177,7 +176,7 @@ def _wrap(module, path, components, config, pg_collection):
             )
         kv_size = module.config.kv_channels * groups
         q_size = module.config.kv_channels * module.config.num_attention_heads
-        adapters = ModuleDict(
+        adapters = nn.ModuleDict(
             {
                 "adapter_q": make(q_size) if "linear_q" in components else None,
                 "adapter_k": make(kv_size) if "linear_k" in components else None,
@@ -191,7 +190,7 @@ def _wrap(module, path, components, config, pg_collection):
                 "Canonical gate/up adapters currently require a dense gated MLP"
             )
         # Each adapter already represents one half; do not split its checkpoint tensor again.
-        adapters = ModuleDict(
+        adapters = nn.ModuleDict(
             {
                 "adapter_gate": (
                     make(attrs.out_features // 2, path + ".gate")
@@ -223,37 +222,6 @@ def _wrap(module, path, components, config, pg_collection):
         )
         return wrapper_type(module, adapter, pg_collection=pg_collection)
     return LoRALinear(module, adapter, pg_collection=pg_collection)
-
-
-def _set_in_proj_splits(chunk):
-    """Give each Mamba/GDN in_proj adapter its owning layer's output sections.
-
-    GatedDeltaNet, GatedDeltaNet2 and KimiDeltaAttention list their in_proj output sections
-    (sizes on this TP rank) and names. ``ParallelLinearAdapter.sharded_state_dict`` uses them
-    to save ``linear_out.weight`` per section, like the base ``in_proj.weight``.
-    """
-    for module in chunk.modules():
-        sections = getattr(module, "in_proj_split_sections", None)
-        names = getattr(module, "in_proj_split_names", None)
-        adapter = getattr(getattr(module, "in_proj", None), "adapter", None)
-        if sections is None and all(
-            hasattr(module, name)
-            for name in ("d_inner_local_tp", "ngroups_local_tp", "d_state", "nheads_local_tp")
-        ):
-            sections = (
-                module.d_inner_local_tp,
-                module.d_inner_local_tp,
-                module.ngroups_local_tp * module.d_state,
-                module.ngroups_local_tp * module.d_state,
-                module.nheads_local_tp,
-            )
-            names = ("z", "x", "B", "C", "dt")
-        if (
-            sections is not None
-            and names is not None
-            and isinstance(adapter, ParallelLinearAdapter)
-        ):
-            adapter.in_proj_split = (tuple(sections), tuple(names))
 
 
 def apply_lora(model, config: LoRAConfig, *, pg_collection, training=True):
@@ -289,7 +257,6 @@ def apply_lora(model, config: LoRAConfig, *, pg_collection, training=True):
                     visit(module, path)
 
         visit(chunk)
-        _set_in_proj_splits(chunk)
         chunk.train(training)
         if not training:
             chunk.requires_grad_(False)

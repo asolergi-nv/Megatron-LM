@@ -8,10 +8,6 @@ from typing import Literal, Optional
 
 import torch
 
-from megatron.core import dist_checkpointing
-from megatron.core.dist_checkpointing.dict_utils import nested_values
-from megatron.core.dist_checkpointing.mapping import ShardedTensor, ShardedTensorFactory
-from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.inference.engine_factory import build_dynamic_inference_engine
 from megatron.core.inference.engines import DynamicInferenceEngine
 from megatron.core.inference.quantization.utils import (
@@ -27,21 +23,10 @@ from megatron.training.argument_utils import (
     hybrid_config_from_args,
     inference_cfg_container_from_args,
 )
-from megatron.training.checkpointing import (
-    get_checkpoint_name,
-    get_checkpoint_tracker_filename,
-    get_loaded_iteration,
-    load_checkpoint,
-    read_metadata,
-)
+from megatron.training.checkpointing import load_weights
 from megatron.training.config.training_config import TokenizerConfig
 from megatron.training.global_vars import get_run_config, get_tokenizer
-from megatron.training.models import (
-    GPTModelBuilder,
-    GPTModelConfig,
-    HybridModelBuilder,
-    ModelBuilder,
-)
+from megatron.training.models import GPTModelBuilder, HybridModelBuilder, ModelBuilder
 
 try:
     from megatron.post_training.model_config import (
@@ -123,73 +108,6 @@ def get_model_builder(
     return builder_cls(model_config)
 
 
-def _get_checkpoint_model_modifier(args: Namespace, requested_state_dicts: list):
-    """Map model sharded keys onto a checkpoint that nests the model under a prefix.
-
-    Retains the load templates so unloaded-tensor diagnostics see any aliases resolved
-    after this modifier, rather than a snapshot of the originally requested names.
-    """
-    prefix = getattr(args, 'checkpoint_model_prefix', '')
-    if not prefix:
-        return None
-
-    def modifier(sharded_state_dict):
-        apply_prefix_mapping(sharded_state_dict, {'': prefix})
-        requested_state_dicts.append(sharded_state_dict)
-
-    return modifier
-
-
-def _checkpoint_tensor_keys(state_dict):
-    """Yield actual storage keys, including aliases resolved inside tensor factories."""
-    for value in nested_values(state_dict):
-        if isinstance(value, ShardedTensorFactory):
-            yield from _checkpoint_tensor_keys(value.build())
-        elif isinstance(value, ShardedTensor):
-            yield value.key
-
-
-def _warn_on_unloaded_checkpoint_tensors(
-    args: Namespace,
-    checkpoint,
-    requested_keys: set,
-    checkpoint_group: Optional[torch.distributed.ProcessGroup] = None,
-) -> None:
-    """Warn about checkpoint tensors under the model prefix that no rank loaded.
-
-    Loading one model out of a larger checkpoint cannot use strict key checking (the other
-    submodules' tensors are always unused), so a module this build omits, e.g. because of a
-    config default that differs from the one the checkpoint was trained with, would otherwise
-    be dropped silently.
-    """
-    gathered = [None] * torch.distributed.get_world_size(checkpoint_group)
-    torch.distributed.all_gather_object(gathered, sorted(requested_keys), group=checkpoint_group)
-    if checkpoint.ckpt_step is not None:
-        release = False
-    else:
-        _, release = read_metadata(get_checkpoint_tracker_filename(checkpoint.load))
-    if torch.distributed.get_rank(checkpoint_group) != 0:
-        return
-
-    requested = set().union(*gathered)
-    checkpoint_dir = get_checkpoint_name(
-        checkpoint.load, get_loaded_iteration(), release, return_base_dir=True
-    )
-    unloaded = sorted(
-        key
-        for key in dist_checkpointing.load_tensors_metadata(checkpoint_dir)
-        if key.startswith(args.checkpoint_model_prefix)
-        # Factories (e.g. fused in_proj) expand into sub-keys of the requested key.
-        and key not in requested
-        and not any(key.startswith(f"{requested_key}.") for requested_key in requested)
-    )
-    if unloaded:
-        logger.warning(
-            f"{len(unloaded)} checkpoint tensors under '{args.checkpoint_model_prefix}' were not "
-            f"loaded; check that the model config matches the checkpoint: {unloaded[:20]}"
-        )
-
-
 def inference_config_from_args(args: Namespace):
     """Create the inference run config from the arguments, before ``initialize_megatron``.
 
@@ -241,30 +159,7 @@ def get_model_for_inference(
     # Load checkpoint. Inference must not start from random weights.
     checkpoint = get_run_config().checkpoint
     assert checkpoint.load is not None
-    checkpoint.exit_on_missing_checkpoint = True
-    requested_state_dicts = []
-    load_checkpoint(
-        ddp_model=model,
-        optimizer=None,
-        opt_param_scheduler=None,
-        strict=not args.inference_ckpt_non_strict,
-        tp_group=pg_collection.tp if pg_collection is not None else None,
-        pp_group=pg_collection.pp if pg_collection is not None else None,
-        dp_cp_group=pg_collection.dp_cp if pg_collection is not None else None,
-        dp_group=pg_collection.dp if pg_collection is not None else None,
-        expt_dp_group=pg_collection.expt_dp if pg_collection is not None else None,
-        checkpoint_group=checkpoint_group,
-        model_sharded_state_dict_modifier=_get_checkpoint_model_modifier(
-            args, requested_state_dicts
-        ),
-    )
-    if requested_state_dicts:
-        requested_keys = {
-            key
-            for state_dict in requested_state_dicts
-            for key in _checkpoint_tensor_keys(state_dict)
-        }
-        _warn_on_unloaded_checkpoint_tensors(args, checkpoint, requested_keys, checkpoint_group)
+    load_weights(model, checkpoint.load, step=checkpoint.ckpt_step, process_group=checkpoint_group)
 
     # No virtual PP.
     assert len(model) == 1, "Above condition should have caught this"
@@ -468,11 +363,6 @@ def add_inference_args(parser: ArgumentParser) -> ArgumentParser:
         action='store_false',
         dest="record_throughput",
         help="Disable throughput recording in --output-file",
-    )
-    group.add_argument(
-        "--inference-ckpt-non-strict",
-        action="store_true",
-        help="Load checkpoint with `strict=False`.",
     )
     group.add_argument(
         "--termination-id",

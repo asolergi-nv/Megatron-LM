@@ -812,7 +812,7 @@ def _layer_wise_muon(ns_batch_size, nesterov):
     )
     pg_collection = ProcessGroupCollection.use_mpu_process_groups()
     optimizer = get_megatron_optimizer(
-        config, [model], pg_collection=pg_collection, use_gloo_process_groups=False
+        config, [model], pg_collection=pg_collection
     )
     return model, [getattr(o, 'optimizer', o) for o in optimizer.chained_optimizers], optimizer
 

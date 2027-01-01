@@ -577,7 +577,6 @@ def _check_te_mega_op_matches_native_moe(
         assert keys == set(reference.state_dict())
         assert candidate.token_dispatcher is None
         assert not list(candidate.megakernel_experts.parameters())
-        assert candidate.megakernel_experts.sharded_state_dict() == {}
         if accumulate_main_grad:
             for parameter in candidate.experts.parameters():
                 parameter.main_grad = torch.zeros(

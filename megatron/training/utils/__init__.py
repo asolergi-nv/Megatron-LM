@@ -8,7 +8,6 @@ from megatron.training.utils.common_utils import (
     get_device_arch_version,
     get_ltor_masks_and_position_ids,
     get_nvtx_range,
-    has_nvrx_checkpointing_async_support,
     has_nvrx_installed,
     is_first_or_last_pipeline_stage,
     is_gtp_remat_active,
@@ -23,7 +22,6 @@ from megatron.training.utils.common_utils import (
     report_memory,
     setup_multi_storage_client,
     to_empty_if_meta_device,
-    update_use_dist_ckpt,
     warn_rank_0,
 )
 from megatron.training.utils.log_utils import append_to_progress_log

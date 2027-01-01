@@ -45,7 +45,6 @@ def distillation_config_from_args(
 
     distillation = DistillationConfig(
         teacher_load=args.export_kd_teacher_load,
-        teacher_ckpt_format=args.export_kd_teacher_ckpt_format,
         loss=load_distillation_loss_yaml(args.export_kd_cfg) if args.export_kd_cfg else {},
     )
     teacher_args = _load_teacher_model_config(

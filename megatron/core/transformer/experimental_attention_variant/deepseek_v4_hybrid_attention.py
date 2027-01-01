@@ -9,7 +9,6 @@ from typing import Callable, NoReturn, Optional, Protocol, Union
 import torch
 
 from megatron.core import tensor_parallel
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict, ShardedTensor
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.models.common.embeddings import (
     RotaryEmbedding,
@@ -439,26 +438,6 @@ class DSv4HybridAttention(Attention):
                 )
             state_dict.setdefault(f"{prefix}linear_o_group_proj._extra_state", None)
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
-
-    def sharded_state_dict(
-        self, prefix: str = "", sharded_offsets: tuple = (), metadata: Optional[dict] = None
-    ) -> ShardedStateDict:
-        """Keep the legacy grouped-projection key for model and optimizer checkpoints."""
-        sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
-        if not self._uses_te_batched_linear:
-            return sharded_state_dict
-
-        checkpoint_key = f"{prefix}linear_o_group_proj"
-        runtime_key = f"{checkpoint_key}.weight"
-        runtime_sharded_weight = sharded_state_dict.pop(runtime_key)
-        sharded_state_dict.pop(f"{prefix}linear_o_group_proj._extra_state", None)
-        assert isinstance(runtime_sharded_weight, ShardedTensor)
-        assert len(runtime_sharded_weight.local_shape) == 2
-        # The optimizer and model now share the legacy matrix layout. Keep the
-        # parameter object and shard metadata intact; only its public key changes.
-        runtime_sharded_weight.key = checkpoint_key
-        sharded_state_dict[checkpoint_key] = runtime_sharded_weight
-        return sharded_state_dict
 
     def _apply_linear_o_group_proj(self, input_: torch.Tensor) -> torch.Tensor:
         """Apply TE BatchedLinear when available, otherwise copy-free batched GEMMs.

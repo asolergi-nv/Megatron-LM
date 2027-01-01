@@ -20,11 +20,7 @@ if _EXAMPLES_MULTIMODAL not in sys.path:
 
 import torch  # noqa: E402
 
-from examples.inference.advanced.vlm_dynamic_inference import (  # noqa: E402
-    _detect_vlm_from_checkpoint,
-    _print_resolved_args,
-    add_vlm_inference_args,
-)
+from examples.inference.advanced.vlm_dynamic_inference import add_vlm_inference_args  # noqa: E402
 from examples.inference.advanced.vlm_dynamic_inference import (  # noqa: E402
     get_model as get_vlm_model,
 )
@@ -145,14 +141,9 @@ def add_text_generation_server_args(parser: argparse.ArgumentParser):
 def parse_args_and_detect_vlm(
     extra_args_provider, args_defaults: dict, user_passed_attrs: Optional[set] = None
 ):
-    """Parse CLI args and auto-detect VLM vs language model only from the checkpoint.
+    """Build the architecture from explicit launch arguments.
 
-    `add_multimodal_extra_args` via `add_text_generation_server_args` requires
-    --language-model-type or --tokenizer-prompt-format for a text-only checkpoint, so this injects
-    placeholders before parsing when the caller hasn't already set them, then overwrites them with
-    real values once the checkpoint shape is known.
-    Precedence for VLM-relevant args is CLI > checkpoint > parser default.
-
+    Native DCP checkpoints contain weights, not the launcher's argument namespace.
     Callers that inject their own argv defaults first should compute user_passed_attrs beforehand
     and pass it in.
 
@@ -179,12 +170,10 @@ def parse_args_and_detect_vlm(
     initialize_megatron(build_tokenizer=False)
     args = get_args()
 
-    is_vlm = _detect_vlm_from_checkpoint(args, user_passed_attrs=user_passed_attrs)
+    is_vlm = bool(getattr(args, "vision_model_type", None))
     from megatron.training.argument_utils import model_config_from_args
     from megatron.training.models import LLaVAModelConfig
 
-    # Detection can update text-only and MIMO language backbones as well as VLMs.
-    # Keep the MIMO checkpoint provider's Hybrid configuration and prefix dispatch.
     model_config_cls = (
         LLaVAModelConfig
         if is_vlm and getattr(args, "mimo_checkpoint_prefix_map", None) is None
@@ -200,10 +189,8 @@ def parse_args_and_detect_vlm(
     # use --use-tiling explicitly.
     if getattr(args, 'use_tiling', False):
         args.dynamic_resolution = False
-    if is_vlm:
-        _print_resolved_args("resolved VLM arguments", args)
     if torch.distributed.get_rank() == 0:
-        print(f"Auto-detected model type: {'VLM' if is_vlm else 'GPT'}")
+        print(f"Model type: {'VLM' if is_vlm else 'GPT'}")
 
     return args, is_vlm
 
@@ -503,8 +490,6 @@ if __name__ == "__main__":
         # conflicting choice on the CLI.
         if "fp16" not in user_passed_attrs and "bf16" not in user_passed_attrs:
             _defaults.append("--bf16")
-        if "use_checkpoint_args" not in user_passed_attrs:
-            _defaults.append("--use-checkpoint-args")
         if "inference_dynamic_batching" not in user_passed_attrs:
             _defaults.append("--inference-dynamic-batching")
         # Materialize logits for every prompt position (not just the last) so

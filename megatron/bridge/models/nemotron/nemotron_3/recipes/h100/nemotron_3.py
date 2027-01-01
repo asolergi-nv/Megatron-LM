@@ -84,7 +84,6 @@ from megatron.bridge import AutoBridge
 from megatron.bridge.models.common.recipes.common import _pretrain_common, _sft_common
 from megatron.core.transformer.enums import AttnBackend
 from megatron.training.config import PretrainConfigContainer
-from megatron.training.config.comm_overlap import CommOverlapConfig
 from megatron.training.config.mixed_precision import bf16_mixed
 from megatron.training.peft import LoRAConfig
 
@@ -145,7 +144,6 @@ def nemotron_3_nano_4b_pretrain_8gpu_h100_bf16_config() -> PretrainConfigContain
     cfg.logger.log_throughput = True
     cfg.checkpoint.save_interval = 50
     cfg.checkpoint.load = None
-    cfg.checkpoint.dist_ckpt_strictness = "log_all"
     cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
@@ -205,8 +203,6 @@ def nemotron_3_nano_pretrain_8gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.data.dataloader.num_workers = 8
     cfg.tokenizer.tokenizer_model = _NEMOTRON_3_NANO_HF_MODEL_ID
     cfg.checkpoint.save_interval = 200
-    cfg.checkpoint.ckpt_assume_constant_structure = True
-    cfg.checkpoint.dist_ckpt_strictness = "log_all"
     cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
@@ -299,11 +295,7 @@ def nemotron_3_super_pretrain_16gpu_h100_bf16_config() -> PretrainConfigContaine
     # Bridge's default Super tokenizer: the shared Nemotron 3 tokenizer of the Nano repository.
     cfg.tokenizer.tokenizer_model = _NEMOTRON_3_NANO_HF_MODEL_ID
     cfg.checkpoint.save_interval = 200
-    cfg.checkpoint.async_save = True
     # Asynchronous saves need the persistent checkpoint worker.
-    cfg.checkpoint.use_persistent_ckpt_worker = True
-    cfg.checkpoint.ckpt_assume_constant_structure = True
-    cfg.checkpoint.dist_ckpt_strictness = "log_all"
     cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
@@ -395,7 +387,6 @@ def nemotron_3_nano_4b_sft_8gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.tokenizer.tokenizer_model = _NEMOTRON_3_NANO_4B_HF_MODEL_ID
     cfg.logger.log_throughput = True
     cfg.checkpoint.load = None
-    cfg.checkpoint.dist_ckpt_strictness = "log_all"
     cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
@@ -464,8 +455,6 @@ def nemotron_3_nano_sft_8gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.logger.log_interval = 10
     cfg.logger.log_timers_to_tensorboard = False
     cfg.checkpoint.save_interval = 200
-    cfg.checkpoint.ckpt_assume_constant_structure = True
-    cfg.checkpoint.dist_ckpt_strictness = "log_all"
     cfg.rng.seed = 1234
     cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
@@ -611,12 +600,7 @@ def nemotron_3_ultra_sft_384gpu_h100_bf16_openmathinstruct2_packed_config() -> (
     cfg.tokenizer.tokenizer_model = _NEMOTRON_3_ULTRA_HF_MODEL_ID
     cfg.rng.te_rng_tracker = True
     cfg.checkpoint.save_interval = 250
-    cfg.checkpoint.async_save = True
     # Asynchronous saves need the persistent checkpoint worker.
-    cfg.checkpoint.use_persistent_ckpt_worker = True
-    cfg.checkpoint.async_write_results_mp_mode = "spawn"
-    cfg.checkpoint.ckpt_assume_constant_structure = True
-    cfg.checkpoint.dist_ckpt_strictness = "log_all"
     cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
@@ -670,7 +654,6 @@ def nemotron_3_nano_4b_peft_8gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.tokenizer.tokenizer_model = _NEMOTRON_3_NANO_4B_HF_MODEL_ID
     cfg.logger.log_throughput = True
     cfg.checkpoint.load = None
-    cfg.checkpoint.dist_ckpt_strictness = "log_all"
     cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
@@ -727,8 +710,6 @@ def nemotron_3_nano_peft_8gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.logger.log_interval = 10
     cfg.logger.log_timers_to_tensorboard = False
     cfg.checkpoint.save_interval = 200
-    cfg.checkpoint.ckpt_assume_constant_structure = True
-    cfg.checkpoint.dist_ckpt_strictness = "log_all"
     cfg.rng.seed = 1234
     cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
@@ -809,11 +790,7 @@ def nemotron_3_super_peft_1gpu_h100_bf16_config() -> PretrainConfigContainer:
     cfg.rng.te_rng_tracker = True
     cfg.logger.log_interval = 10
     cfg.checkpoint.save_interval = 200
-    cfg.checkpoint.async_save = True
     # Asynchronous saves need the persistent checkpoint worker.
-    cfg.checkpoint.use_persistent_ckpt_worker = True
-    cfg.checkpoint.ckpt_assume_constant_structure = True
-    cfg.checkpoint.dist_ckpt_strictness = "log_all"
     cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg
 
@@ -927,10 +904,6 @@ def nemotron_3_ultra_peft_32gpu_h100_bf16_openmathinstruct2_packed_config() -> (
     cfg.tokenizer.tokenizer_model = _NEMOTRON_3_ULTRA_HF_MODEL_ID
     cfg.rng.te_rng_tracker = True
     cfg.checkpoint.save_interval = 250
-    cfg.checkpoint.async_save = True
     # Asynchronous saves need the persistent checkpoint worker.
-    cfg.checkpoint.use_persistent_ckpt_worker = True
-    cfg.checkpoint.ckpt_assume_constant_structure = True
-    cfg.checkpoint.dist_ckpt_strictness = "log_all"
     cfg.forward_step = "megatron.training.forward_steps.llm_step:forward_step"
     return cfg

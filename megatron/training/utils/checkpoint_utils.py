@@ -4,7 +4,7 @@ import logging
 import os
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import torch
 
@@ -19,11 +19,9 @@ from megatron.core._rank_utils import safe_get_rank, safe_get_world_size
 from megatron.core.msc_utils import MultiStorageClientFeature
 from megatron.training.config.instantiate_utils import _reject_unsafe_target_name
 from megatron.training.config.utils import sanitize_dataclass_config
-from megatron.training.state import TrainState
 from megatron.training.utils.common_utils import print_rank_0
 
 CONFIG_FILE = "run_config.yaml"
-TRAIN_STATE_FILE = "train_state.pt"
 _RUNTIME_ONLY_TARGETS = frozenset({"megatron.core.timers.Timers"})
 
 logger = logging.getLogger(__name__)
@@ -63,96 +61,6 @@ def join_paths(*paths: str) -> str:
     return str(path)
 
 
-def get_checkpoint_train_state_filename(checkpoints_path: str, prefix: Optional[str] = None) -> str:
-    """Get the filename for the train state tracker file.
-
-    This file typically stores metadata about the latest checkpoint, like the iteration number.
-
-    Args:
-        checkpoints_path: Base directory where checkpoints are stored.
-        prefix: Optional prefix (e.g., 'latest') to prepend to the filename.
-
-    Returns:
-        The full path to the train state tracker file.
-    """
-    if prefix is None:
-        return join_paths(checkpoints_path, TRAIN_STATE_FILE)
-    else:
-        return join_paths(checkpoints_path, f"{prefix}_{TRAIN_STATE_FILE}")
-
-
-_ITERATION_DIR_MARKERS = (
-    CONFIG_FILE,  # run_config.yaml: written into every MLM and Megatron Bridge iteration
-    TRAIN_STATE_FILE,  # train_state.pt: per-iteration train state (the root holds latest_*)
-    "metadata.json",  # MCore distributed checkpoint (torch_dist)
-    ".metadata",  # PyTorch DCP checkpoint (torch_dcp, fsdp_dtensor)
-)
-
-
-def is_checkpoint_iteration_directory(path: Optional[str]) -> bool:
-    """Whether ``path`` is one checkpoint iteration (e.g. ``/ckpts/iter_0001000``) rather than
-    a checkpoint root holding tracker files and ``iter_*`` directories."""
-    if path is None:
-        return False
-    return any(file_exists(join_paths(path, marker)) for marker in _ITERATION_DIR_MARKERS)
-
-
-def read_train_state(train_state_filename: str, *, broadcast: bool = True) -> TrainState:
-    """Read the train state metadata from a .pt file (rank 0 only).
-
-    Reads the file on rank 0 and broadcasts the result to other ranks if
-    torch.distributed is initialized. Otherwise, loads the file locally.
-
-    Args:
-        train_state_filename: Path to the train state .pt file.
-        broadcast: False reads the file on the calling rank alone, for callers that may run on
-            a subset of the ranks.
-
-    Returns:
-        An initialized TrainState object.
-    """
-    if broadcast and torch.distributed.is_initialized():
-        state_obj = [None]
-        if safe_get_rank() == 0:
-            try:
-                if MultiStorageClientFeature.is_enabled():
-                    msc = MultiStorageClientFeature.import_package()
-                    state_dict = msc.torch.load(
-                        train_state_filename, map_location="cpu", weights_only=True
-                    )
-                else:
-                    state_dict = torch.load(
-                        train_state_filename, map_location="cpu", weights_only=True
-                    )
-                ts = TrainState()
-                ts.load_state_dict(state_dict)
-                state_obj[0] = ts
-            except Exception as e:
-                error_msg = f"ERROR: Unable to load train state file {train_state_filename}: {e}"
-                sys.stderr.write(error_msg + "\n")
-                state_obj[0] = {"error": True, "msg": error_msg}
-
-        print_rank_0(f"Broadcasting TrainState from rank 0 to all {safe_get_world_size()} ranks")
-        torch.distributed.broadcast_object_list(state_obj, src=0)
-
-        if isinstance(state_obj[0], dict) and state_obj[0].get("error", False):
-            raise RuntimeError(state_obj[0]["msg"])
-
-        return state_obj[0]
-
-    try:
-        if MultiStorageClientFeature.is_enabled():
-            msc = MultiStorageClientFeature.import_package()
-            state_dict = msc.torch.load(train_state_filename, map_location="cpu", weights_only=True)
-        else:
-            state_dict = torch.load(train_state_filename, map_location="cpu", weights_only=True)
-        ts = TrainState()
-        ts.load_state_dict(state_dict)
-        return ts
-    except Exception as e:
-        raise RuntimeError(f"Unable to load train state file {train_state_filename}: {e}") from e
-
-
 def get_checkpoint_run_config_filename(checkpoints_path: str) -> str:
     """Get the filename for the run configuration file within a checkpoint directory.
 
@@ -187,7 +95,7 @@ def _prepare_run_config(config_dict: Any) -> dict[str, Any]:
     """Sanitize and validate a parsed run config before target resolution."""
     config_dict = _sanitize_run_config_object(config_dict)
     _validate_run_config_targets(config_dict)
-    return apply_run_config_backward_compat(config_dict)
+    return sanitize_dataclass_config(config_dict)
 
 
 def read_run_config(run_config_filename: str) -> dict[str, Any]:
@@ -272,21 +180,3 @@ def _sanitize_run_config_object(obj: Any) -> Any:
     if isinstance(obj, list):
         return [_sanitize_run_config_object(item) for item in obj]
     return obj
-
-
-def apply_run_config_backward_compat(config_dict: dict[str, Any]) -> dict[str, Any]:
-    """Apply backward compatibility transformations to run config.
-
-    This function handles dataclass config fields that should not be passed to
-    the constructor when loading older checkpoints. It automatically detects
-    init=False fields by inspecting the target class.
-
-    The entire config is sanitized recursively to handle init=False fields in any part of the configuration hierarchy.
-
-    Args:
-        config_dict: The full run configuration dictionary.
-
-    Returns:
-        The config dictionary with backward compatibility fixes applied.
-    """
-    return sanitize_dataclass_config(config_dict)

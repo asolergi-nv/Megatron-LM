@@ -875,7 +875,7 @@ def test_run_config_restores_the_nemotron_omni_config_and_builder(tmp_path):
 
     # The loader expects a torch_dist checkpoint; this test only exercises its config path.
     with patch.object(
-        checkpoint_module.dist_checkpointing, "check_is_distributed_checkpoint", return_value=True
+        checkpoint_module, "find_checkpoint", side_effect=lambda path, step=None: path
     ):
         loaded, _ = checkpoint_module.load_model_config(tmp_path)
 
@@ -918,7 +918,7 @@ def test_config_only_super_omni_export_keeps_the_super_omni_identity(tmp_path):
 
     # The loader expects a torch_dist checkpoint; this test only exercises its config path.
     with patch.object(
-        checkpoint_module.dist_checkpointing, "check_is_distributed_checkpoint", return_value=True
+        checkpoint_module, "find_checkpoint", side_effect=lambda path, step=None: path
     ):
         bridge = AutoBridge.from_auto_config(str(checkpoint), str(reference))
 

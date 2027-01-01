@@ -183,13 +183,11 @@ def test_standard_moe_training_and_clipping(
         optimizer_config,
         [reference_model],
         pg_collection=reference_process_group_collection,
-        use_gloo_process_groups=False,
     )
     optimizer = get_megatron_optimizer(
         optimizer_config,
         [model],
         pg_collection=process_group_collection,
-        use_gloo_process_groups=False,
     )
     if optimizer_name == "muon":
         assert isinstance(optimizer, ChainedOptimizer)
@@ -321,13 +319,11 @@ def test_canonical_moe_training_and_clipping(
         optimizer_config,
         [reference_model],
         pg_collection=reference_process_group_collection,
-        use_gloo_process_groups=False,
     )
     optimizer = get_megatron_optimizer(
         optimizer_config,
         [model],
         pg_collection=process_group_collection,
-        use_gloo_process_groups=False,
     )
     assert isinstance(optimizer, FullyShardedOptimizer)
     optimizer.reload_model_params()
@@ -733,7 +729,6 @@ def test_canonical_grouped_experts_reshard_and_update(
             clip_grad=0.0,
         ),
         [model],
-        use_gloo_process_groups=False,
     )
     assert isinstance(optimizer, FullyShardedOptimizer)
     assert isinstance(model.module, FsdpModule)

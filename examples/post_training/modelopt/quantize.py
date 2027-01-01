@@ -63,8 +63,8 @@ from megatron.post_training.model_config import (
 from megatron.post_training.utils import print_distributed_quant_summary, report_current_memory_info
 from megatron.training import get_args, initialize_megatron
 from megatron.training.arguments import parse_and_validate_args
-from megatron.training.checkpointing import load_checkpoint, save_checkpoint
-from megatron.training.global_vars import set_run_config
+from megatron.training.checkpointing import load_weights
+from megatron.training.global_vars import get_run_config, set_run_config
 from megatron.training.utils import print_rank_0
 
 warnings.filterwarnings("ignore")
@@ -494,6 +494,8 @@ if __name__ == "__main__":
     initialize_megatron(training=False)
 
     args = get_args()
+    if args.save is not None:
+        raise ValueError("Native training checkpoints do not support ModelOpt weight export")
 
     tokenizer = get_hf_tokenizer()
 
@@ -502,7 +504,7 @@ if __name__ == "__main__":
     report_current_memory_info()
 
     if cfg.checkpoint.load is not None:
-        load_checkpoint(model, None, None, strict=not args.untie_embeddings_and_output_weights)
+        load_weights(model, get_run_config().checkpoint.load)
         print_rank_0("Done loading checkpoint")
 
     def _custom_prompt_forward_loop_func(model):
@@ -585,9 +587,6 @@ if __name__ == "__main__":
             print_rank_0("Weights are now compressed to low-bit!")
 
         print_distributed_quant_summary(model, "Quantized Model:")
-
-    if args.save is not None:
-        save_checkpoint(1, model, None, None, 0, release=True)
 
     # Free calibration/quantization memory before generate (do this after saving in case it causes issues)
     gc.collect()

@@ -159,23 +159,6 @@ def get_gpt_modelopt_spec(
     else:
         attn_mask_type = AttnMaskType.causal
 
-    moe_sharded_state_dict_keys_map = {}
-    dense_sharded_state_dict_keys_map = {}
-    if remap_te_layernorm:
-        input_layernorm_map = {'input_layernorm.': 'self_attention.linear_qkv.layer_norm_'}
-        mla_qk_layernorm_map = {
-            "self_attention.q_layernorm.": 'self_attention.linear_q_up_proj.layer_norm_',
-            "self_attention.kv_layernorm.": 'self_attention.linear_kv_up_proj.layer_norm_',
-        }
-        dense_sharded_state_dict_keys_map = {'pre_mlp_layernorm.': 'mlp.linear_fc1.layer_norm_'}
-        if not config.multi_latent_attention:
-            moe_sharded_state_dict_keys_map.update(input_layernorm_map)
-            dense_sharded_state_dict_keys_map.update(input_layernorm_map)
-        else:
-            if config.qk_layernorm:
-                moe_sharded_state_dict_keys_map.update(mla_qk_layernorm_map)
-                dense_sharded_state_dict_keys_map.update(mla_qk_layernorm_map)
-
     if real_quant_cfg == "None":
         transformer_layer = TransformerLayer
     elif real_quant_cfg == "fp8_real_quant":
@@ -227,7 +210,6 @@ def get_gpt_modelopt_spec(
             mlp=dense_mlp_spec,
             mlp_bda=get_bias_dropout_add,
             # Map TE-layernorm-fusion keys back
-            sharded_state_dict_keys_map=dense_sharded_state_dict_keys_map,
         ),
     )
 
@@ -257,7 +239,6 @@ def get_gpt_modelopt_spec(
             mlp=moe_mlp_spec,
             mlp_bda=get_bias_dropout_add,
             # Map TE-layernorm-fusion keys back
-            sharded_state_dict_keys_map=moe_sharded_state_dict_keys_map,
         ),
     )
 

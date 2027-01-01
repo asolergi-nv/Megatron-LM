@@ -7,7 +7,6 @@ from typing import Optional, Tuple, Union
 import torch
 from torch import Tensor
 
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.inference.utils import lm_head_can_emit
 from megatron.core.models.backends import backend_slot, get_backend_from_config
 from megatron.core.ops.loss.backends import select_cross_entropy
@@ -25,10 +24,9 @@ from megatron.core.process_groups_config import (
 )
 from megatron.core.transformer.cuda_graphs import CudaGraphManager
 from megatron.core.transformer.module import MegatronModule
-from megatron.core.transformer.multi_token_prediction import tie_word_embeddings_state_dict
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.transformer.utils import ensure_metadata_has_dp_cp_group, set_attention_backend
-from megatron.core.utils import get_pg_rank, get_pg_size, make_tp_sharded_tensor_for_checkpoint
+from megatron.core.transformer.utils import set_attention_backend
+from megatron.core.utils import get_pg_size
 
 
 def _validate_supplied_collection(owner: str, pg_collection: ProcessGroupCollection) -> None:
@@ -531,113 +529,3 @@ class LanguageModule(MegatronModule):
         logits = self._scale_logits(logits).float()
 
         return mtp_hidden, logits
-
-    def sharded_state_dict(
-        self,
-        prefix: str = '',
-        sharded_offsets: Tuple[Tuple[int, int, int]] = (),
-        metadata: Optional[dict] = None,
-    ) -> ShardedStateDict:
-        """Sharded state dict implementation that handles the output layer weights tying.
-
-        Args:
-            prefix (str): Module name prefix.
-            sharded_offsets (tuple): PP related offsets, expected to be empty at this module level.
-            metadata (Optional[Dict]): metadata controlling sharded state dict creation.
-
-        Returns:
-            ShardedStateDict: sharded state dict for the LanguageModel
-        """
-        assert not sharded_offsets, "Unexpected sharded offsets"
-
-        # Guard for cases metadata is not provided
-        metadata = ensure_metadata_has_dp_cp_group(metadata)
-
-        sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
-
-        first_stage_word_emb_key = f'{prefix}embedding.word_embeddings.weight'
-        output_layer_weight_key = f'{prefix}output_layer.weight'
-        output_layer_bias_key = f'{prefix}output_layer.bias'
-
-        # Multi-Token Prediction (MTP) needs embedding layer in mtp process stage.
-        # If MTP is not placed in the pre processing stage, we need to maintain a copy of
-        # embedding layer in the mtp process stage and tie it to the embedding in the pre
-        # processing stage.
-        # Note: MTP loss is computed at post_process stage, so the output_layer on mtp_process
-        # rank doesn't need special tying - it's not used for loss computation.
-        if getattr(self, 'mtp_process', False) and not self.pre_process:
-            emb_weight = self.embedding.word_embeddings.weight
-            tie_word_embeddings_state_dict(
-                sharded_state_dict,
-                emb_weight,
-                first_stage_word_emb_key,
-                tp_group=self.tp_group,
-                dp_cp_group=metadata['dp_cp_group'],
-            )
-        if self.share_embeddings_and_output_weights:
-            self.tie_embeddings_and_output_weights_state_dict(
-                sharded_state_dict, output_layer_weight_key, first_stage_word_emb_key, metadata
-            )
-        elif self.post_process:
-            # Make sure the output layer follows the embeddings padding logic
-            sharded_state_dict[output_layer_weight_key].allow_shape_mismatch = True
-
-        # Regardless of sharing the output weights with embeddings, we must handle the bias padding
-        if self.post_process and output_layer_bias_key in sharded_state_dict:
-            sharded_state_dict[output_layer_bias_key].allow_shape_mismatch = True
-
-        return sharded_state_dict
-
-    def tie_embeddings_and_output_weights_state_dict(
-        self,
-        sharded_state_dict: ShardedStateDict,
-        output_layer_weight_key: str,
-        first_stage_word_emb_key: str,
-        metadata: dict = {},
-    ) -> None:
-        """Ties the embedding and output weights in a given sharded state dict.
-
-        Args:
-            sharded_state_dict (ShardedStateDict): state dict with the weight to tie
-            output_layer_weight_key (str): key of the output layer weight in the state dict.
-                This entry will be replaced with a tied version
-            first_stage_word_emb_key (str): this must be the same as the
-                ShardedTensor.key of the first stage word embeddings.
-
-        Returns: None, acts in-place
-        """
-        if not self.post_process:
-            # No output layer
-            assert output_layer_weight_key not in sharded_state_dict, sharded_state_dict.keys()
-            return
-
-        if self.pre_process:
-            # Output layer is equivalent to the embedding already
-            return
-
-        # If use Multi-Token Prediction (MTP), we need maintain both embedding layer and output
-        # layer in mtp process stage. In this case, if share_embeddings_and_output_weights is True,
-        # the shared weights will be stored in embedding layer, and output layer will not have
-        # any weight.
-        if getattr(self, 'mtp_process', False):
-            # No output layer
-            assert output_layer_weight_key not in sharded_state_dict, sharded_state_dict.keys()
-            return
-
-        # Replace the default output layer with a one sharing the weights with the embedding
-        del sharded_state_dict[output_layer_weight_key]
-        tensor = self.shared_embedding_or_output_weight()
-        last_stage_word_emb_replica_id = (
-            1,  # copy of first stage embedding
-            0,
-            get_pg_rank(metadata['dp_cp_group']),
-        )
-
-        sharded_state_dict[output_layer_weight_key] = make_tp_sharded_tensor_for_checkpoint(
-            tensor=tensor,
-            key=first_stage_word_emb_key,
-            replica_id=last_stage_word_emb_replica_id,
-            allow_shape_mismatch=True,
-            tp_group=self.tp_group,
-            dp_cp_group=metadata['dp_cp_group'],
-        )

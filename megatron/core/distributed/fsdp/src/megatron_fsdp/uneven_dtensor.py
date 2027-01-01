@@ -203,56 +203,6 @@ def validate_uneven_dtensor(dtensor: DTensor) -> None:
     )
 
 
-def filter_unflattened_state_dict(state_dict, key_chain=[], visit_condition=lambda x: False):
-    """
-    Recursively traverses an unflattened state_dict and collects keys
-    of items that meet the visit_condition. The keys are returned as lists
-    of strings representing the path to each item in the state_dict.
-    """
-    visit_items = []
-    for key, value in state_dict.items():
-        if isinstance(value, dict):
-            # Recurse into nested dictionaries
-            visit_items += filter_unflattened_state_dict(
-                value, key_chain=key_chain + [key], visit_condition=visit_condition
-            )
-        elif visit_condition(value):
-            # If the value meets the visit condition, process it
-            visit_items.append(key_chain + [key])
-    return visit_items
-
-
-def get_unflattened_state_dict(state_dict, key_chain=[]):
-    """Get a value from an unflattened state_dict at the specified key chain."""
-    current = state_dict
-    for key in key_chain:
-        if isinstance(current, dict) and key in current:
-            # Navigate through the nested dictionary
-            current = current[key]
-        else:
-            raise KeyError(f"Key {key_chain} not found in state_dict")
-
-    return current
-
-
-def preprocess_state_dict_for_uneven_dtensor(state_dict: dict) -> dict:
-    """
-    Preprocess the state_dict to prepare it for saving or loading unevenly sharded DTensors.
-    This function modifies the DTensors in the state_dict to include chunk metadata
-    and write items closures.
-    """
-    visit_dtensor = filter_unflattened_state_dict(
-        state_dict, visit_condition=lambda x: isinstance(x, DTensor)
-    )
-    # Sort the keys, since some state dictionaries are mocked
-    # and extended to include empty global keys.
-    for key_chain in sorted(visit_dtensor):
-        # Get the DTensor at the key chain
-        dtensor = get_unflattened_state_dict(state_dict, key_chain)
-        update_uneven_dtensor_chunk_metadata(dtensor)
-    return state_dict
-
-
 def uneven_dtensor_to_full_tensor(dtensor: DTensor) -> torch.Tensor:
     """
     Gather a DTensor with potentially uneven sharding across ranks into a full tensor.

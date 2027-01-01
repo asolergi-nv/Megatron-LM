@@ -6,8 +6,8 @@ import logging
 import warnings
 from abc import ABC
 from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Dict, Optional, Protocol, Union
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Optional, Protocol, Union
 
 if TYPE_CHECKING:
     from megatron.core.tensor_parallel.random import CheckpointWithoutOutputManager
@@ -28,8 +28,6 @@ except ImportError:
     from megatron.core.telemetry.fallbacks import managed_span as _otel_managed_span
 
 from megatron.core import parallel_state, tensor_parallel
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict
-from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.enums import Fp8Recipe
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.ops.norm.torch_norm import LayerNormBuilder
@@ -310,8 +308,6 @@ class TransformerLayerSubmodules:
         mlp (Union[ModuleSpec, type]): Specification for the MLP in Dense layer.
         mlp_bda (Union[ModuleSpec, type]): Specification for the bias-dropout-add operation
             after the MLP.
-        sharded_state_dict_keys_map (Dict[str, str]): Mapping for sharded tensor keys to be applied
-            in the `sharded_state_dict` method.
     """
 
     input_layernorm: LayerNormBuilder = IdentityOp
@@ -328,10 +324,6 @@ class TransformerLayerSubmodules:
     mlp_hyper_connection: Union[ModuleSpec, type] = IdentityOp
     mlp: MlpBuilder | type[IdentityOp] = IdentityOp
     mlp_bda: Union[ModuleSpec, type] = IdentityFuncOp
-
-    # Mapping for sharded tensor keys to be applied in `sharded_state_dict` method
-    sharded_state_dict_keys_map: Dict[str, str] = field(default_factory=dict)
-
 
 class BaseTransformerLayer(ABC):
     """A common parent class for `TransformerLayer` like implementations.
@@ -2041,29 +2033,6 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
         )
 
         return output
-
-    def sharded_state_dict(
-        self, prefix: str = '', sharded_offsets: tuple = (), metadata: Optional[dict] = None
-    ) -> ShardedStateDict:
-        """
-        Generate a sharded state dictionary for the transformer layer.
-
-        Args:
-            prefix (str, optional): Prefix to be added to all keys in the state dict.
-            sharded_offsets (tuple, optional): Tuple of sharding offsets.
-            metadata (Optional[dict], optional): Additional metadata for sharding.
-
-        Returns:
-            ShardedStateDict: A dictionary containing the sharded state of the transformer layer.
-        """
-        sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
-        prefixed_map = {
-            f'{prefix}{k}': f'{prefix}{v}'
-            for k, v in self.submodules_config.sharded_state_dict_keys_map.items()
-        }
-        if prefixed_map:
-            apply_prefix_mapping(sharded_state_dict, prefixed_map)
-        return sharded_state_dict
 
     def configure_fused_tp_inference(
         self,

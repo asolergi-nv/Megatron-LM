@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
-from megatron.training import argument_utils, arguments, checkpointing, global_vars, training
+from megatron.training import argument_utils, arguments, global_vars, training
 from megatron.training.argument_utils import profiling_config_from_args
 from megatron.training.config import ProfilingConfig, StragglerDetectionConfig
 from megatron.training.config.container import ConfigContainerBase
@@ -412,22 +412,6 @@ def test_pytorch_consumer_inputs_and_resume_progress(
     backend.stop.assert_called_once()
     cudart.assert_not_called()
     assert observer.unregister_callback.call_count == int(chakra)
-
-
-@pytest.mark.parametrize("options", [[], ["--profile"], ["--profile", "--use-pytorch-profiler"]])
-def test_checkpoint_profiling_does_not_override_current_run(monkeypatch, options):
-    args, config = cli_config(*options, "--profile-step-start", "7", "--profile-ranks", "2")
-    args.rank = 0
-    args.load = "checkpoint"
-    saved_args = SimpleNamespace(profile=True, profile_step_start=100, profile_ranks=[99])
-    state = {"args": saved_args, "checkpoint_version": 3.0}
-    monkeypatch.setattr(
-        checkpointing,
-        "_load_base_checkpoint",
-        Mock(return_value=(state, "checkpoint", False, None)),
-    )
-    checkpointing.load_args_from_checkpoint(args)
-    assert asdict(profiling_config_from_args(args)) == asdict(config)
 
 
 @pytest.mark.parametrize(

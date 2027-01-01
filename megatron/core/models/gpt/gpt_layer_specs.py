@@ -139,14 +139,6 @@ def get_gpt_layer_with_inference_submodules(
             pre_mlp_layernorm=backend.layer_norm() if num_experts else IdentityOp,
             mlp=mlp,
             mlp_bda=get_bias_dropout_add,
-            sharded_state_dict_keys_map={
-                "mlp.0.weight": "mlp.linear_fc1.layer_norm_weight",
-                "mlp.0.bias": "mlp.linear_fc1.layer_norm_bias",
-                "mlp.1.basic_ops.0.weight": "mlp.linear_fc1.weight",
-                "mlp.1.basic_ops.1.bias": "mlp.linear_fc1.bias",
-                "mlp.3.basic_ops.0.weight": "mlp.linear_fc2.weight",
-                "mlp.3.basic_ops.1.bias": "mlp.linear_fc2.bias",
-            },
         )
 
 
@@ -264,15 +256,6 @@ def get_gpt_layer_with_transformer_engine_submodules(
                 ),
                 mlp=mlp,
                 mlp_bda=get_bias_dropout_add,
-                sharded_state_dict_keys_map=(
-                    {
-                        "self_attention.linear_q_down_proj.layer_norm_": "input_layernorm.",
-                        "self_attention.linear_kv_down_proj.layer_norm_": "input_layernorm.",
-                        "self_attention.linear_qkv_down_proj.layer_norm_": "input_layernorm.",
-                    }
-                    if fuse_input_layernorm
-                    else {}
-                ),
             )
         return TransformerLayerSubmodules(
             input_layernorm=backend.layer_norm(has_residual=True),
@@ -318,14 +301,6 @@ def get_gpt_layer_with_transformer_engine_submodules(
             pre_mlp_layernorm=backend.layer_norm(has_residual=True) if num_experts else IdentityOp,
             mlp=mlp,
             mlp_bda=get_bias_dropout_add,
-            sharded_state_dict_keys_map={
-                "mlp.0.weight": "mlp.linear_fc1.layer_norm_weight",
-                "mlp.0.bias": "mlp.linear_fc1.layer_norm_bias",
-                "mlp.1.basic_ops.0.weight": "mlp.linear_fc1.weight",
-                "mlp.1.basic_ops.1.bias": "mlp.linear_fc1.bias",
-                "mlp.3.basic_ops.0.weight": "mlp.linear_fc2.weight",
-                "mlp.3.basic_ops.1.bias": "mlp.linear_fc2.bias",
-            },
         )
 
 
@@ -435,10 +410,6 @@ def get_gpt_layer_local_submodules(
             pre_mlp_layernorm=layer_norm,
             mlp=mlp,
             mlp_bda=get_bias_dropout_add,
-            sharded_state_dict_keys_map={
-                "input_layernorm.": "self_attention.linear_qkv.layer_norm_",
-                "pre_mlp_layernorm.": "mlp.linear_fc1.layer_norm_",
-            },
         )
 
 

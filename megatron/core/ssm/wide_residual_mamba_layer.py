@@ -6,7 +6,6 @@ from dataclasses import dataclass
 
 from torch import Tensor
 
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.ssm.mamba_layer import MambaLayer, MambaLayerSubmodules
 from megatron.core.transformer.identity_op import IdentityOp
@@ -21,8 +20,6 @@ from megatron.core.transformer.wide_residual import (
     StreamwiseSigmoidWideResidualConnection,
     WideResidualFusionSubmoduleMixin,
     WriteReadNorm,
-    apply_combined_residual_keys,
-    load_residual_state,
 )
 from megatron.core.typed_torch import apply_module
 
@@ -112,7 +109,6 @@ class WideResidualMambaLayer(MambaLayer):
         self.residual_write = build_module(
             connections.residual_write, config, self.layer_number, "mamba", operation="write"
         )
-        self.register_load_state_dict_pre_hook(load_residual_state)
         self.residual_stream_hidden_size = (
             config.wide_residual.num_streams * self.config.hidden_size
         )
@@ -128,14 +124,6 @@ class WideResidualMambaLayer(MambaLayer):
                 f"hidden_size={self.config.hidden_size}, got "
                 f"{self.residual_read.branch_hidden_size}."
             )
-
-    def sharded_state_dict(
-        self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict | None = None
-    ) -> ShardedStateDict:
-        """Build the sharded state dict, using combined residual keys when loading them."""
-        sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
-        apply_combined_residual_keys(sharded_state_dict, prefix, metadata)
-        return sharded_state_dict
 
     def _get_residual_connection(self):
         """Return the connection surrounding the Mamba mixer."""

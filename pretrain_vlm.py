@@ -88,9 +88,8 @@ def model_provider(
         # parallel grid, so resolve it here rather than inside megatron/core.
         pg_collection = ProcessGroupCollection.use_mpu_process_groups()
 
-    assert (
-        cfg.checkpoint.ckpt_format == 'torch'
-    ), "Only ckpt-format torch is supported for VLM training currently."
+    if cfg.checkpoint.save or cfg.checkpoint.load or cfg.checkpoint.pretrained_checkpoint:
+        raise ValueError("Native DCP does not yet support VLM training checkpoints")
     assert not (
         cfg.model.transformer.context_parallel_size > 1 and cfg.model.transformer.pipeline_model_parallel_size > 1
     ), "PP+CP is not yet supported by this script. \

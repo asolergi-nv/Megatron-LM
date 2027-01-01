@@ -27,7 +27,6 @@ from megatron.bridge.models.common.logit_dtype import logit_dtype_kwarg
 from megatron.bridge.models.common.transformer_config import TransformerConfig
 from megatron.bridge.models.gemma.gemma4_config import Gemma4DenseModelConfig, Gemma4ModelConfig
 from megatron.bridge.models.gemma.modeling_gemma4.model import (
-    HAVE_TE,
     Gemma4DenseRotaryEmbedding,
     Gemma4OutputLayer,
     Gemma4RotaryEmbedding,
@@ -41,6 +40,7 @@ from megatron.bridge.models.gemma.modeling_gemma4.model import (
     wire_gemma4_kv_sharing,
 )
 from megatron.bridge.models.gemma.modules import Gemma4LanguageModelEmbedding, extend_instance
+from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.models.gpt import GPTModel
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer import ModuleSpec

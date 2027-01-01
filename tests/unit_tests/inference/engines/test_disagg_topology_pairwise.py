@@ -13,10 +13,12 @@ import pytest
 import torch
 import torch.distributed as dist
 import zmq
+from torch.distributed import checkpoint as dcp
 
-from megatron.core import dist_checkpointing, parallel_state
+from megatron.core import parallel_state
 from megatron.core.inference.disaggregation.utils import transfer_peer_records
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
+from tests.unit_tests.dist_checkpointing import model_tensors
 from tests.unit_tests.inference.engines.disagg_test_utils import (
     ForwardWitness,
     _enqueue_decode_handoff,
@@ -50,12 +52,7 @@ def model_config(tp, pp, transformer_impl="transformer_engine", model_provider="
 
 
 def load_canonical_model(model, checkpoint_path):
-    loaded = dist_checkpointing.load(model.sharded_state_dict(), checkpoint_path)
-    model.load_state_dict(loaded)
-    current = model.state_dict()
-    for name, value in loaded.items():
-        if torch.is_tensor(value):
-            assert torch.equal(current[name].cpu(), value.cpu()), name
+    dcp.load(model_tensors([model]), checkpoint_id=checkpoint_path)
 
 
 @contextmanager
@@ -228,7 +225,7 @@ def test_real_model_heterogeneous_handoff(tmp_path, case):
             model = source_engine.controller.inference_wrapped_model.model
             # The checkpoint is the canonical source of truth and its access
             # integrity validation checks complete, non-overlapping weight shards.
-            dist_checkpointing.save(model.sharded_state_dict(), checkpoint_path)
+            dcp.save(model_tensors([model]), checkpoint_id=checkpoint_path)
             load_canonical_model(model, checkpoint_path)
             source_group = dist.get_process_group_ranks(source_engine.pg_collection.mp)
             source_groups = gather(source_group, control)

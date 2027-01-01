@@ -22,9 +22,6 @@
 from typing import Any, Optional, Tuple
 
 import torch
-from torch import nn
-
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 
 from .wrappers import AdapterWrapper
 
@@ -77,42 +74,6 @@ class LoRALinear(AdapterWrapper):
         if not self._base_returns_tuple:
             return combined_output
         return combined_output, bias
-
-
-class ModuleDict(nn.ModuleDict):
-    """
-    nn.ModuleDict with a sharded_state_dict implementation for checkpointing
-    """
-
-    def sharded_state_dict(
-        self,
-        prefix: str = "",
-        sharded_offsets: Tuple[Tuple[int, int, int]] = (),
-        metadata: Optional[dict] = None,
-    ) -> "ShardedStateDict":
-        """Retrieve the sharded state dictionary of the wrapped module and adapter.
-
-        This method is used for distributed checkpointing, combining the sharded states
-        of both the main module and the adapter.
-
-        Args:
-            prefix (str): A prefix added to parameter and buffer names. Defaults to ''.
-            sharded_offsets (Tuple[Tuple[int, int, int]]): Offsets for sharded parameters.
-                                                           Defaults to an empty tuple.
-            metadata (Optional[dict]): Additional metadata for the sharded state.
-                                       Defaults to None.
-
-        Returns:
-            ShardedStateDict: The combined sharded state dictionary.
-        """
-        sharded_state_dict = {}
-        for key, layer in self.items():
-            if layer is None:
-                continue
-            sharded_state_dict.update(
-                layer.sharded_state_dict(f"{prefix}{key}.", sharded_offsets, metadata)
-            )
-        return sharded_state_dict
 
 
 class LoRALinearSplitQKV(AdapterWrapper):

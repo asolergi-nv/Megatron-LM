@@ -94,7 +94,7 @@ def test_run_config_round_trip_keeps_the_nested_minicpmo_config(tmp_path):
     _write_run_config(model_config, tmp_path)
     # The loader expects a torch_dist checkpoint; this test only exercises its config path.
     with patch.object(
-        checkpoint_module.dist_checkpointing, "check_is_distributed_checkpoint", return_value=True
+        checkpoint_module, "find_checkpoint", side_effect=lambda path, step=None: path
     ):
         loaded, _ = checkpoint_module.load_model_config(tmp_path)
 
@@ -114,7 +114,7 @@ def test_export_config_takes_the_saved_precision(tmp_path):
     model_config.bf16 = False
     _write_run_config(model_config, tmp_path)
     with patch.object(
-        checkpoint_module.dist_checkpointing, "check_is_distributed_checkpoint", return_value=True
+        checkpoint_module, "find_checkpoint", side_effect=lambda path, step=None: path
     ):
         loaded, _ = checkpoint_module.load_model_config(tmp_path)
 
@@ -146,9 +146,7 @@ def test_loading_takes_remote_code_trust_from_the_caller(tmp_path, saved_trust, 
 
     with (
         patch.object(
-            checkpoint_module.dist_checkpointing,
-            "check_is_distributed_checkpoint",
-            return_value=True,
+            checkpoint_module, "find_checkpoint", side_effect=lambda path, step=None: path,
         ),
         pytest.raises(_StopBeforeBuild),
     ):

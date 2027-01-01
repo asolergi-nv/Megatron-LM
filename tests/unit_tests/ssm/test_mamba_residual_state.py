@@ -16,10 +16,7 @@ from megatron.core.ssm.mamba_mixer import MambaMixer
 from megatron.core.ssm.wide_residual_mamba_layer import WideResidualMambaLayer
 from megatron.core.transformer.module import TwoStageAttentionLayer
 from megatron.core.transformer.residual_connection import ResidualBranchInput
-from megatron.core.transformer.wide_residual import (
-    StreamwiseSigmoidWideResidualConnection,
-    load_residual_state,
-)
+from megatron.core.transformer.wide_residual import StreamwiseSigmoidWideResidualConnection
 from megatron.core.transformer.wide_residual_config import WideResidualConfig
 
 
@@ -80,7 +77,6 @@ def _layer(wide, fp32, dropout=0.0):
         layer.residual_write = StreamwiseSigmoidWideResidualConnection(
             layer.config, 1, "mamba", operation="write"
         )
-        layer.register_load_state_dict_pre_hook(load_residual_state)
     return layer
 
 
@@ -320,28 +316,3 @@ def test_replay_selection_stays_in_layer_binding(wide, is_block_end):
         assert context.calls[0] == "_compute_read"
         if not is_block_end:
             assert context.calls[-1] == "_compute_write"
-
-
-def test_wr_registration_and_legacy_load_are_unchanged():
-    layer = _layer(True, True)
-    before = [(name, id(param)) for name, param in layer.named_parameters()]
-    expected = {name: value.detach().clone() for name, value in layer.state_dict().items()}
-    prepared, _ = layer._prepare_mixer_state(torch.randn(2, 1, 24))
-    layer._apply_mixer_update(layer.mixer(prepared.branch_input), prepared.state)
-    assert [(name, id(param)) for name, param in layer.named_parameters()] == before
-    assert not isinstance(prepared, nn.Module)
-    assert not set(map(id, layer.residual_read.parameters())) & set(
-        map(id, layer.residual_write.parameters())
-    )
-    assert layer.residual_read.read_map.logit.is_residual_map_parameter
-    assert layer.residual_write.retention.retention_logit.is_wide_residual_retention_parameter
-    legacy = {
-        name.replace("residual_read.", "residual_connection.").replace(
-            "residual_write.", "residual_connection."
-        ): value
-        for name, value in expected.items()
-    }
-    destination = _layer(True, True)
-    destination.load_state_dict(legacy, strict=True)
-    for name, value in destination.state_dict().items():
-        torch.testing.assert_close(value, expected[name], rtol=0, atol=0)

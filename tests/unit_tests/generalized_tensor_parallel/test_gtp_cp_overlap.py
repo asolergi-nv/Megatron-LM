@@ -67,10 +67,6 @@ class _Model(torch.nn.Module):
     def forward(self, x):
         return self.layer(x, attention_mask=None)[0]
 
-    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-        return self.layer.sharded_state_dict(prefix + "layer.", sharded_offsets, metadata)
-
-
 def _build(tp, cp, weight, distopt, per_token, initial=None, num_sequence_shards=1):
     ps.destroy_model_parallel()
     reset_gtp_state()
@@ -135,7 +131,6 @@ def _build(tp, cp, weight, distopt, per_token, initial=None, num_sequence_shards
         ),
         [ddp],
         pg_collection=pg,
-        use_gloo_process_groups=False,
     )
     return ddp, optimizer, pg, saved
 
@@ -232,72 +227,6 @@ def test_attention_gradients_and_adam_updates(
                 torch.testing.assert_close(weights[name], target, rtol=0.03, atol=2e-3)
                 if grad_target is not None:
                     torch.testing.assert_close(grads[name], grad_target, rtol=0.03, atol=2e-3)
-    finally:
-        ps.destroy_model_parallel()
-        reset_gtp_state()
-
-
-@pytest.mark.parametrize("tp", [1, 2])
-def test_model_and_adam_checkpoint_after_cp_extension(tp, tmp_path_dist_ckpt):
-    """CP1 -> CP2 with two GTP sequence shards preserves model and optimizer ownership."""
-    from megatron.core.dist_checkpointing import ShardedTensor, load, save
-    from tests.unit_tests.dist_checkpointing import TempNamedDir
-
-    if dist.get_world_size() != 4 * tp:
-        pytest.skip(f"Requires {4 * tp} ranks")
-    metadata = {"distrib_optim_sharding_type": "dp_reshardable"}
-
-    def state(model, optimizer, pg, loading=False):
-        model_state = model.module.sharded_state_dict(metadata={"dp_cp_group": pg.dp_cp_gtp_remat})
-        return {
-            "model": model_state,
-            "optimizer": optimizer.sharded_state_dict(
-                model_state, is_loading=loading, metadata=metadata
-            ),
-        }
-
-    def state_tensors(value):
-        if isinstance(value, ShardedTensor):
-            yield value
-        elif isinstance(value, dict):
-            if getattr(value.get("padding"), "data", False):
-                return  # Padding is reallocated, not live optimizer state.
-            for child in value.values():
-                yield from state_tensors(child)
-        elif isinstance(value, (list, tuple)):
-            for child in value:
-                yield from state_tensors(child)
-
-    def snapshot(state_dict):
-        return {
-            (leaf.key, leaf.global_offset): leaf.data.clone()
-            for leaf in state_tensors(state_dict)
-            if leaf.data is not None
-        }
-
-    try:
-        model, optimizer, pg, _ = _build(tp, 1, 2, True, False, num_sequence_shards=2)
-        _step(model, optimizer, pg, 0)
-        saved_state = state(model, optimizer, pg)
-        expected_weights = {n: p.detach().clone() for n, p in model.module.named_parameters()}
-        # Distinct moments expose accidental checkpoint writer/key aliasing.
-        for leaf in state_tensors(saved_state["optimizer"]):
-            if "exp_avg" in leaf.key and leaf.data is not None:
-                leaf.data.fill_(dist.get_rank() + 1)
-        expected = snapshot(saved_state["optimizer"])
-        assert expected and any("exp_avg" in key for key, _ in expected)
-        with TempNamedDir(tmp_path_dist_ckpt / f"gtpcp_tp{tp}", sync=True) as directory:
-            save(saved_state, directory)
-            model, optimizer, pg, _ = _build(tp, 2, 2, True, False, num_sequence_shards=2)
-            restored = load(state(model, optimizer, pg, loading=True), directory)
-            model.module.load_state_dict(restored["model"])
-            optimizer.load_state_dict(restored["optimizer"])
-            actual = snapshot(state(model, optimizer, pg)["optimizer"])
-            assert actual.keys() == expected.keys()
-            for key in expected:
-                torch.testing.assert_close(actual[key], expected[key], rtol=0, atol=0)
-            for name, param in model.module.named_parameters():
-                torch.testing.assert_close(param, expected_weights[name], rtol=0, atol=0)
     finally:
         ps.destroy_model_parallel()
         reset_gtp_state()

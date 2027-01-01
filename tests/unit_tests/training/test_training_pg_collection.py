@@ -28,7 +28,7 @@ from megatron.core.transformer.module import MegatronModule
 from megatron.training import global_vars, training
 from megatron.training.arguments import parse_args
 from megatron.training.models.dist_utils import _ddp_wrap
-from tests.unit_tests.dist_checkpointing.utils import init_basic_mock_args
+from tests.unit_tests.dist_checkpointing import init_basic_mock_args
 from tests.unit_tests.test_utilities import Utils
 
 pytestmark = pytest.mark.skipif(

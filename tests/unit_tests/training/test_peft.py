@@ -11,8 +11,6 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from megatron.core import dist_checkpointing
-from megatron.core.dist_checkpointing.mapping import ShardedTensor
 from megatron.core.extensions.transformer_engine import TEColumnParallelGroupedLinear, TELinear
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_layer_with_transformer_engine_spec
@@ -35,7 +33,7 @@ from megatron.training.models import GPTModelConfig, HybridModelConfig
 from megatron.training.models.mimo import MimoBuildConfig
 from megatron.training.peft import LoRAConfig
 from megatron.training.peft.transform import apply_lora
-from megatron.training.peft.utils import checkpoint_kwargs, prepare_lora_model
+from megatron.training.peft.utils import prepare_lora_model
 from tests.unit_tests.test_utilities import Utils
 
 
@@ -113,7 +111,6 @@ def test_full_recompute_preserves_lora_gradients_with_frozen_inputs():
 def test_peft_rejects_operations_that_bypass_adapters(run_config, feature, message):
     run_config.model.peft = LoRAConfig()
     run_config.checkpoint.pretrained_checkpoint = "/unused/base"
-    run_config.checkpoint.ckpt_format = "torch_dist"
     setattr(run_config.model.transformer, feature, True)
     if feature == "freeze_base_model_for_mtp":
         run_config.model.transformer.mtp_num_layers = 1
@@ -173,7 +170,6 @@ def test_lora_checks_hybrid_expert_configs(run_config, feature, message):
         ),
     )
     run_config.checkpoint.pretrained_checkpoint = "/unused/base"
-    run_config.checkpoint.ckpt_format = "torch_dist"
     if message:
         with pytest.raises(ValueError, match=message):
             run_config.validate()
@@ -187,7 +183,6 @@ def test_peft_rejects_embedding_gradient_deferral(run_config, shared_outer):
     # shared-outer FC1 additionally lacks the required activation buffers.
     run_config.model.peft = LoRAConfig(experts_shared_outer_loras=shared_outer)
     run_config.checkpoint.pretrained_checkpoint = "/unused/base"
-    run_config.checkpoint.ckpt_format = "torch_dist"
     transformer = run_config.model.transformer
     transformer.pipeline_model_parallel_size = 2
     transformer.pipeline_dtype = torch.float32
@@ -278,7 +273,7 @@ def test_hyperball_lora_only_uses_distributed_scalar_optimizer(monkeypatch, run_
             pg_collection=groups,
         )
         optimizer = get_megatron_optimizer(
-            config, chunks, pg_collection=groups, use_gloo_process_groups=False
+            config, chunks, pg_collection=groups
         )
         (owner,) = optimizer.chained_optimizers
         assert isinstance(owner, DistributedOptimizer)
@@ -294,7 +289,6 @@ def test_mimo_peft_rejected_before_building(run_config, use_peft):
         peft=LoRAConfig() if use_peft else None,
     )
     run_config.checkpoint.pretrained_checkpoint = "/unused/base"
-    run_config.checkpoint.ckpt_format = "torch_dist"
     if use_peft:
         with pytest.raises(ValueError, match="PEFT does not support MIMO"):
             run_config.validate()
@@ -388,7 +382,7 @@ def test_setup_can_rebuild_one_peft_recipe(monkeypatch, run_config, request, sha
 
 
 @pytest.mark.parametrize("projections", [("gate",), ("up",), ("gate", "up")])
-def test_canonical_mlp_outputs_gradients_and_checkpoint(projections, tmp_path_dist_ckpt):
+def test_canonical_mlp_outputs_and_gradients(projections, tmp_path_dist_ckpt):
     Utils.initialize_model_parallel(1, 1)
     previous_precision = torch.get_float32_matmul_precision()
     try:
@@ -453,25 +447,7 @@ def test_canonical_mlp_outputs_gradients_and_checkpoint(projections, tmp_path_di
             torch.testing.assert_close(adapter.linear_in.weight.grad, a.grad)
             torch.testing.assert_close(adapter.linear_out.weight.grad, b.grad)
 
-        metadata = {"dp_cp_group": groups.dp_cp}
-        state = wrapper.adapter.sharded_state_dict(metadata=metadata)
-        for projection in projections:
-            # Each projection is already one half of FC1; no extra SwiGLU split.
-            shard = state[f"adapter_{projection}.linear_out.weight"]
-            assert isinstance(shard, ShardedTensor)
-            assert shard.global_shape == (8, 2)
-        saved = {name: p.detach().clone() for name, p in wrapper.adapter.named_parameters()}
-        dist_checkpointing.save(state, str(tmp_path_dist_ckpt))
-        with torch.no_grad():
-            for parameter in wrapper.adapter.parameters():
-                parameter.zero_()
-        loaded = dist_checkpointing.load(
-            wrapper.adapter.sharded_state_dict(metadata=metadata), str(tmp_path_dist_ckpt)
-        )
-        wrapper.adapter.load_state_dict(loaded)
-        for name, parameter in wrapper.adapter.named_parameters():
-            torch.testing.assert_close(parameter, saved[name], rtol=0, atol=0)
-        torch.testing.assert_close(wrapper(x)[0], actual.detach(), rtol=0, atol=0)
+
     finally:
         torch.set_float32_matmul_precision(previous_precision)
         Utils.destroy_model_parallel()
@@ -508,7 +484,7 @@ def test_float32_adapters_survive_bfloat16_wrapping():
 
 
 @pytest.mark.parametrize("model_cls", [GPTModelConfig, HybridModelConfig])
-def test_peft_config_roundtrip_and_checkpoint_selection(run_config, model_cls):
+def test_peft_config_roundtrip(run_config, model_cls):
     run_config.model = model_cls(transformer=run_config.model.transformer)
     run_config.model.peft = LoRAConfig(
         target_modules=["0"], dim=2, canonical_qkv_projections=True, experts_shared_outer_loras=True
@@ -522,12 +498,6 @@ def test_peft_config_roundtrip_and_checkpoint_selection(run_config, model_cls):
         restored_model.validate()
     model = nn.Sequential(nn.Linear(4, 4))
     apply_lora(model, run_config.model.peft, pg_collection=None)
-    select = checkpoint_kwargs(model, run_config)["adapter_key_filter"]
-    selected = {name for name in model.state_dict() if select(name)}
-    assert selected == {"0.adapter.linear_in.weight", "0.adapter.linear_out.weight"}
-    assert not select("0._extra_state")
-    run_config.model.transformer.fp8 = "hybrid"
-    assert not select("0._extra_state")  # A plain linear has no FP8 history.
 
 
 @pytest.mark.parametrize("canonical", [False, True, "query_only", "gated_qkv", "gated_query"])

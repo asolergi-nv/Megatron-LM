@@ -29,7 +29,6 @@ from megatron.bridge.models.sarvam.sarvam_config import (
     _get_sarvam_moe_pipeline_layout,
 )
 from megatron.bridge.models.sarvam.sarvam_moe_bridge import SarvamMoEBridge
-from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
 from megatron.training.config.utils import serialize_value
 from megatron.training.config.yaml_utils import safe_yaml_representers
 
@@ -82,9 +81,7 @@ def _save_run_config(model_config: ModelConfig, directory) -> None:
         (directory / "run_config.yaml").write_text(
             yaml.safe_dump({"model": serialize_value(model_config)})
         )
-    save_config(
-        CheckpointingConfig(sharded_backend="torch_dist", sharded_backend_version=1), directory
-    )
+    (directory / ".metadata").touch()
 
 
 class TestSarvamMoEPipelineLayout:

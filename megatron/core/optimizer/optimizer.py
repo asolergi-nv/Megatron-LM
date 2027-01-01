@@ -7,7 +7,6 @@ import logging
 import math
 import warnings
 from abc import ABC, abstractmethod
-from itertools import chain
 from logging import getLogger
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
@@ -39,13 +38,6 @@ except ImportError:
 
 from .. import parallel_state, tensor_parallel
 from ..config_logger import has_config_logger_enabled, log_config_to_disk
-from ..dist_checkpointing.mapping import ShardedStateDict
-from ..dist_checkpointing.optimizer import (
-    get_param_id_to_sharded_param_map,
-    make_sharded_optimizer_tensor,
-    optim_state_to_sharding_state,
-)
-from ..dist_checkpointing.utils import add_prefix_for_sharding
 from ..fp8_utils import (
     is_blockwise_float8tensor,
     is_mxfp8tensor,
@@ -156,43 +148,9 @@ param_group_identifier_keys = (
 )
 
 
-def get_param_group_identifier_value(param_group: Dict, key: str):
-    """Return a parameter-group identifier value with backward-compatible defaults."""
-    if key in param_group:
-        return param_group[key]
-    pre_key = f"pre_{key}"
-    if pre_key in param_group:
-        return param_group[pre_key]
-    if key == 'is_dsa_indexer':
-        # Pre-DSA checkpoints lack the key; False keeps them matching non-indexer groups.
-        return False
-    # Upstream treats missing and explicit None as equivalent when matching groups.
-    return None
-
-
 def get_param_group_identifier_tuple(param_group: Dict) -> tuple:
-    """Return the tuple used to match optimizer parameter groups across checkpoints."""
-    return tuple(
-        get_param_group_identifier_value(param_group, key) for key in param_group_identifier_keys
-    )
-
-
-_IS_DSA_INDEXER_INDEX = param_group_identifier_keys.index('is_dsa_indexer')
-
-_PRE_SPLIT_CHECKPOINT_HINT = (
-    "\n\nThis looks like a checkpoint written before the DSA indexer was given its own "
-    "parameter group: it has one group where there are now two, so the indexer group "
-    "matches nothing. The distributed optimizer loads these by letting both of today's "
-    "groups inherit the single saved one; this optimizer cannot, because it also takes the "
-    "saved group's parameter *ordering*, and the saved ordering interleaves indexer and "
-    "backbone parameters that are now partitioned. Load with --use-distributed-optimizer, "
-    "or start from fresh optimizer state."
-)
-
-
-def _is_dsa_indexer_identifier(identifier: tuple) -> bool:
-    """Whether this identifier names the indexer half of the DSA parameter-group split."""
-    return bool(identifier[_IS_DSA_INDEXER_INDEX])
+    """Identify a logical optimizer group independently of its rank and order."""
+    return tuple(param_group.get(key) for key in param_group_identifier_keys)
 
 
 def _missing_param_group_message(identifier: tuple, saved_groups: Dict[tuple, Dict]) -> str:
@@ -203,75 +161,6 @@ def _missing_param_group_message(identifier: tuple, saved_groups: Dict[tuple, Di
         f"Available keys:\n{available_keys}\n"
         f"Parameter group key definition: {param_group_identifier_keys}"
     )
-
-
-PRE_SPLIT_PARAM_INDEX_ATTR = 'pre_split_param_index'
-
-
-def _expand_pre_split_param_groups(
-    current_groups: List[Dict], needed_groups: List[tuple], saved_groups: Dict[tuple, Dict]
-) -> List[Dict]:
-    """Rebuild the one saved group into the several the optimizer now has.
-
-    A checkpoint written before the indexer split numbered its parameters over a grouping
-    that no longer exists, and torch matches saved state to live parameters by flattened
-    position. Handing each of today's groups the saved numbers of *its own* parameters makes
-    those positions agree again, so every parameter is given back its own state.
-
-    The numbers are read off the parameters, where ``_tag_pre_split_param_index`` put them
-    when the groups were built -- see there for why they cannot be derived at this point.
-    """
-    final_groups = []
-    for group, identifier in zip(current_groups, needed_groups):
-        source = find_saved_param_group(identifier, saved_groups)
-        if source is None:
-            message = _missing_param_group_message(identifier, saved_groups)
-            if _is_dsa_indexer_identifier(identifier):
-                message += _PRE_SPLIT_CHECKPOINT_HINT
-            raise ValueError(message)
-
-        indices = [getattr(p, PRE_SPLIT_PARAM_INDEX_ATTR, None) for p in group['params']]
-        if any(index is None for index in indices):
-            raise ValueError(
-                _missing_param_group_message(identifier, saved_groups)
-                + "\n\nThis checkpoint has fewer parameter groups than the optimizer, which "
-                "needs each parameter's index under the earlier grouping to pair the saved "
-                "state back up. These parameters were not tagged with one, so the checkpoint "
-                "cannot be matched; start from fresh optimizer state."
-            )
-        final_groups.append({**source, 'params': indices})
-
-    assigned = [index for group in final_groups for index in group['params']]
-    if sorted(assigned) != list(range(len(assigned))):
-        raise ValueError(
-            f"Pre-split parameter indices do not form a contiguous numbering "
-            f"(got {len(set(assigned))} distinct of {len(assigned)}); they do not describe "
-            "a single earlier grouping and would pair the saved state up wrongly."
-        )
-    return final_groups
-
-
-def find_saved_param_group(identifier: tuple, saved_groups: Dict[tuple, Dict]) -> Optional[Dict]:
-    """Find the saved group for ``identifier``, falling back across the DSA indexer split.
-
-    A checkpoint written before the indexer had its own parameter group holds one group where
-    there are now two. Both of today's groups were carved out of that one and had identical
-    settings by construction, so either may inherit it -- including ``step``, which the
-    distributed optimizer asserts is uniform and which a group matched to nothing would
-    otherwise restart from zero.
-
-    Returns None when there is no match even after the fallback, leaving the caller to raise;
-    the parameters themselves are never taken from here, only the group's settings.
-    """
-    group = saved_groups.get(identifier)
-    if group is not None:
-        return group
-    if _is_dsa_indexer_identifier(identifier):
-        pre_split = (
-            identifier[:_IS_DSA_INDEXER_INDEX] + (False,) + identifier[_IS_DSA_INDEXER_INDEX + 1 :]
-        )
-        return saved_groups.get(pre_split)
-    return None
 
 
 MTP_GRAD_NORM_GROUP = 'mtp'
@@ -754,24 +643,6 @@ class MegatronOptimizer(ABC):
         """Step the optimizer."""
         pass
 
-    @abstractmethod
-    def sharded_state_dict(
-        self,
-        model_sharded_state_dict: ShardedStateDict,
-        is_loading: bool = False,
-        metadata: Optional[dict] = None,
-    ) -> ShardedStateDict:
-        """Builds sharded state dict for the optimizer, based on model's sharded state dict.
-
-        Args:
-            model_sharded_state_dict (ShardedStateDict): sharded state dict of the model
-            is_loading (bool, optional): flag indicating whether the state dict will be
-                used to save or load the optimizer state. Defaults to False.
-            metadata (dict, optional): metadata controlling the sharded_state_dict logic.
-
-        Returns: optimizer sharded state dict
-        """
-
     @staticmethod
     def _extract_common_per_param_step(state_dict) -> Union[int, torch.Tensor, None]:
         common_step = None
@@ -849,55 +720,13 @@ class MegatronOptimizer(ABC):
         Raises:
             ValueError: If parameter groups in state dict don't match current optimizer.
         """
-
-        def _identifier_for(group: dict) -> tuple:
-            out = []
-            for key in param_group_identifier_keys:
-                # NeMo aliases ``wd_mult``/``lr_mult`` as ``pre_wd_mult``/``pre_lr_mult``.
-                if key in group:
-                    out.append(group[key])
-                elif f"pre_{key}" in group:
-                    out.append(group[f"pre_{key}"])
-                else:
-                    # Defer to the shared accessor, which the distributed optimizer also uses,
-                    # so the two paths cannot disagree about what a key absent from the
-                    # checkpoint means. It still treats a missing value as None in general --
-                    # but ``is_dsa_indexer`` reads as False, matching the group that has it
-                    # False. Returning None here instead meant every checkpoint written before
-                    # that key existed stopped matching on this path, including checkpoints of
-                    # models with no indexer at all, while matching fine on the other.
-                    out.append(get_param_group_identifier_value(group, key))
-            return tuple(out)
-
-        needed_groups = [_identifier_for(g) for g in current_groups]
-        params_in_state_dict_order = [g['params'] for g in state_dict_groups]
-        # Duplicate identifiers here silently clobber: two saved groups with the same tuple
-        # collapse to whichever was inserted last, and one current group inherits the wrong
-        # override state (``max_lr`` etc.). Params are unaffected — they come from the
-        # current optimizer below — but the next step runs at the wrong LR / WD. Adding the
-        # distinguishing field to ``param_group_identifier_keys`` is the fix. See
-        # ``test_filter_reorder_distinguishes_groups_by_max_lr``.
-        loaded_groups_map = {_identifier_for(group): group for group in state_dict_groups}
-
-        # A pre-split checkpoint is missing one specific thing: the indexer group. Both of
-        # today's groups were carved out of a single group written before ``is_dsa_indexer``
-        # existed, so that saved group reads as False for the key and the indexer half of the
-        # split matches nothing. Ask for that group rather than comparing group counts: a
-        # count says only that something is absent, not what, and would send an unrelated
-        # mismatch down the reconstruction path.
-        if any(
-            _is_dsa_indexer_identifier(key) and key not in loaded_groups_map
-            for key in needed_groups
-        ):
-            return _expand_pre_split_param_groups(current_groups, needed_groups, loaded_groups_map)
-
-        # Every current group has to be in the checkpoint, and that is checked here rather
-        # than inside the loop below because the loop zips against the saved groups: a group
-        # missing from the checkpoint but positioned after the ones it does have would never
-        # be visited, and the short result would be rejected by torch several frames away
-        # with "loaded state dict has a different number of parameter groups" and no clue as
-        # to which group or why. A checkpoint with MORE groups is fine and intended -- the
-        # loop filters down to the ones the current optimizer has.
+        needed_groups = [get_param_group_identifier_tuple(group) for group in current_groups]
+        params_in_state_dict_order = [group['params'] for group in state_dict_groups]
+        loaded_groups_map = {
+            get_param_group_identifier_tuple(group): group for group in state_dict_groups
+        }
+        if len(loaded_groups_map) != len(state_dict_groups):
+            raise ValueError("Duplicate optimizer group identifier in state dict")
         for key in needed_groups:
             if key not in loaded_groups_map:
                 raise ValueError(_missing_param_group_message(key, loaded_groups_map))
@@ -1133,113 +962,6 @@ def _strip_module_prefix(name: str) -> str:
     return name
 
 
-def _backfill_gtp_sharded_param_map(
-    id_to_sharded_param_map: dict, float16_groups, model_sharded_state_dict=None
-) -> None:
-    """Backfill the optimizer id->ShardedTensor map with GTP_remat shards it is missing (in place).
-
-    WHAT: ``get_param_id_to_sharded_param_map`` matches an optimizer param to its model
-    ShardedTensor by object identity (``id(model_entry.data) == id(optim_param)``). Two GTP_remat
-    cases break that match:
-      1. Native-FP8 GTP weights: the model entry's data is a *dequantized BF16 copy* of the param
-         (make_tp_sharded_tensor_for_checkpoint). The copy carries a ``_gtp_dequant_src`` backlink
-         to the live FP8 param, so the model's OWN entry is reused here (identity first, tagged
-         ``_debug_name`` second) -- preserving its full offsets (expert axes included) and
-         replica_id.
-      2. Gathered+split factory params (Mamba ``in_proj``): the model entry exposes the *gathered*
-         tensor, so nothing matches the per-shard GTP param. Rebuild the same per-shard
-         ShardedTensor every other GTP_remat weight gets. The rebuild is NOT expert-parallel
-         aware (no expert offsets/replica), so expert params must resolve via case 1; refuse
-         loudly instead of writing colliding shards across EP groups.
-
-    WHEN: only the distributed-Muon path reaches here. ``LayerWiseDistributedOptimizer`` keeps such
-    matrix params whole and routes them through this ``Float16OptimizerWithFloat16Params``.
-    Distributed Adam uses its own ``DistributedOptimizer.sharded_state_dict`` (flat-buffer path)
-    and is unaffected.
-
-    No-op when GTP is unavailable or when every param already matched.
-    """
-    try:
-        from megatron.core.tensor_parallel.gtp_api import (
-            is_gtp_param,
-            make_sharded_tensors_for_checkpoint_with_gtp_remat,
-        )
-    except ImportError:
-        return  # GTP not built in -- nothing to backfill.
-
-    # is_gtp_param matches both the legacy BF16 slice params and native-FP8 GTP params.
-    unmatched = [
-        (param_id, p)
-        for param_id, p in enumerate(chain.from_iterable(float16_groups))
-        if param_id not in id_to_sharded_param_map and is_gtp_param(p)
-    ]
-    if not unmatched:
-        return
-
-    from ..dist_checkpointing.dict_utils import nested_values
-    from ..dist_checkpointing.mapping import ShardedTensor
-
-    # Index the model's own entries by (a) the dequantized-copy backlink and (b) checkpoint key.
-    src_id_to_entry = {}
-    key_to_entry = {}
-    if model_sharded_state_dict is not None:
-        for entry in nested_values(model_sharded_state_dict):
-            src = getattr(getattr(entry, 'data', None), '_gtp_dequant_src', None)
-            if src is not None:
-                src_id_to_entry[id(src)] = entry
-            key = getattr(entry, 'key', None)
-            if key is not None:
-                # Grouped-expert entries share one key (offsets differ) -> ambiguous, drop.
-                key_to_entry[key] = None if key in key_to_entry else entry
-
-    # Groups sourced lazily (below) only when a rebuild is needed, so GTP models on
-    # explicit grids (e.g. MiMo) don't require the global MPU groups unless they hit it.
-    tp_group = None
-    dp_cp_gtp_remat_group = None
-    for param_id, p in unmatched:
-        # Case 1: reuse the model's own entry (native-FP8 dequantized copy broke the id match).
-        entry = src_id_to_entry.get(id(p))
-        if entry is None:
-            name = _strip_module_prefix(getattr(p, '_debug_name', '') or '')
-            candidate = key_to_entry.get(name)
-            # Reuse only a plain ShardedTensor with this shard's local shape; a factory
-            # (gathered data, e.g. Mamba in_proj) must take the per-shard rebuild below.
-            if (
-                candidate is not None
-                and isinstance(candidate, ShardedTensor)
-                and tuple(candidate.data.shape) == tuple(p.shape)
-            ):
-                entry = candidate
-        if entry is not None:
-            id_to_sharded_param_map[param_id] = entry
-            continue
-        # Case 2: rebuild. Not EP-aware -- an expert param rebuilt here would collide across
-        # expert-parallel groups (duplicate writers), so it must have matched above.
-        if not getattr(p, 'allreduce', True):
-            raise ValueError(
-                f"GTP expert-parallel param '{getattr(p, '_debug_name', '')}' (id {param_id}) "
-                "has no matching model ShardedTensor; refusing the EP-unaware rebuild (it would "
-                "write duplicate shards across expert-parallel groups)."
-            )
-        if tp_group is None:
-            tp_group = parallel_state.get_tensor_model_parallel_group()
-            # Required kwarg, unused for GTP-sharded params (offset/replica from the gtp axis).
-            dp_cp_gtp_remat_group = parallel_state.get_data_parallel_group(
-                with_context_parallel=True
-            )
-        # Key by the param's dotted name (set in prod by tag_gtp_params_with_names); the fallback
-        # keeps the function usable in tests where the name was not tagged.
-        key = p._debug_name or f'_gtp_optim_param_{param_id}'
-        rebuilt = make_sharded_tensors_for_checkpoint_with_gtp_remat(
-            {key: p},
-            prefix='',
-            tensor_parallel_layers_axis_map={key: 0},
-            tp_group=tp_group,
-            dp_cp_group=dp_cp_gtp_remat_group,
-        )
-        id_to_sharded_param_map[param_id] = rebuilt[key]
-
-
 class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
     """Float16 optimizer for fp16 and bf16 data types.
 
@@ -1462,91 +1184,6 @@ class Float16OptimizerWithFloat16Params(MixedPrecisionOptimizer):
         if self.grad_scaler:
             state_dict['grad_scaler'] = self.grad_scaler.state_dict()
         state_dict['fp32_from_fp16_params'] = self.fp32_from_float16_groups
-        return state_dict
-
-    def sharded_state_dict(
-        self,
-        model_sharded_state_dict: ShardedStateDict,
-        is_loading: bool = False,
-        metadata: Optional[dict] = None,
-    ):
-
-        if is_loading:
-            self.init_state_fn(self.optimizer, self.config)
-
-        state_dict = self.state_dict()
-
-        # Optimizer state ids enumerate the inner optimizer params: the fp32 main
-        # copies of float16 params, native fp32 params, and any frozen params,
-        # interleaved in the original param-group order. Map each fp32 main copy
-        # back to its model-side param; all other params already are model params.
-        main_param_id_to_model_param = {
-            id(main_param): model_param
-            for model_group, main_group in zip(
-                self.float16_groups, self.fp32_from_float16_groups, strict=True
-            )
-            for model_param, main_param in zip(model_group, main_group, strict=True)
-        }
-
-        def model_params_in_optimizer_order():
-            for param in chain.from_iterable(
-                inner_group['params'] for inner_group in self.optimizer.param_groups
-            ):
-                yield main_param_id_to_model_param.get(id(param), param)
-
-        id_to_sharded_param_map = get_param_id_to_sharded_param_map(
-            model_sharded_state_dict, model_params_in_optimizer_order()
-        )
-
-        _backfill_gtp_sharded_param_map(
-            id_to_sharded_param_map, self.float16_groups, model_sharded_state_dict
-        )
-
-        # Convert fp32_from_fp16_params
-        assert len(state_dict['fp32_from_fp16_params']) == len(
-            state_dict['optimizer']['param_groups']
-        )
-        # State ids of the fp32 main copies only, skipping native fp32 and frozen params.
-        float16_param_ids_per_group = []
-        for state_group, inner_group in zip(
-            state_dict['optimizer']['param_groups'], self.optimizer.param_groups, strict=True
-        ):
-            float16_param_ids_per_group.append(
-                [
-                    param_id
-                    for param_id, param in zip(
-                        state_group['params'], inner_group['params'], strict=True
-                    )
-                    if id(param) in main_param_id_to_model_param
-                ]
-            )
-        state_dict['fp32_from_fp16_params'] = [
-            [
-                make_sharded_optimizer_tensor(
-                    id_to_sharded_param_map[param_id],
-                    fp32_param,
-                    prefix=f'optimizer.state.fp32_param',
-                )
-                for param_id, fp32_param in zip(param_ids, fp32_group, strict=True)
-            ]
-            for fp32_group, param_ids in zip(
-                state_dict['fp32_from_fp16_params'], float16_param_ids_per_group, strict=True
-            )
-        ]
-
-        step = self._extract_common_per_param_step(state_dict['optimizer'])
-
-        # Convert regular optimizer state
-        # all optimizer parameters passed to optim_state_to_sharding_state are
-        # expected to have the same shape as the model parameters,
-        # so we save the step separately and ignore it here
-        optim_state_to_sharding_state(
-            state_dict['optimizer'], id_to_sharded_param_map, exclude_keys="step"
-        )
-        # save step as a shared step among all parameters. Separate per-parameter
-        # steps are not supported
-        if step is not None:
-            state_dict['optimizer']['state']['common_step'] = step
         return state_dict
 
     def load_state_dict(self, state_dict):
@@ -1776,32 +1413,6 @@ class FP32Optimizer(MegatronOptimizer):
         )
         self.optimizer.load_state_dict(state_dict)
 
-    def sharded_state_dict(
-        self,
-        model_sharded_state_dict: ShardedStateDict,
-        is_loading: bool = False,
-        metadata: Optional[dict] = None,
-    ):
-        if is_loading:
-            self.init_state_fn(self.optimizer, self.config)
-
-        state_dict = self.state_dict()
-        id_to_sharded_param_map = get_param_id_to_sharded_param_map(
-            model_sharded_state_dict, self.get_parameters()
-        )
-        step = self._extract_common_per_param_step(state_dict)
-
-        # all optimizer parameters passed to optim_state_to_sharding_state are
-        # expected to have the same shape as the model parameters,
-        # so we save the step separately and ignore it here
-        optim_state_to_sharding_state(state_dict, id_to_sharded_param_map, exclude_keys="step")
-        # save step as a shared step among all parameters. Separate per-parameter
-        # steps are not supported
-        if step is not None:
-            state_dict['state']['common_step'] = step
-        return state_dict
-
-
 class ProxyDict:
     """
     A dictionary-like object that proxies to a list of dictionaries.
@@ -2009,38 +1620,6 @@ class ChainedOptimizer(MegatronOptimizer):
             return self.chained_optimizers[0].state_dict()
         else:
             return [optimizer.state_dict() for optimizer in self.chained_optimizers]
-
-    def sharded_state_dict(
-        self, model_sharded_state_dict: ShardedStateDict, is_loading: bool = False, **kwargs
-    ):
-        metadata = kwargs.get('metadata') or {}
-        # ChainedOptimizer should add its prefix to the tensor state keys only if
-        # DistributedOptimizer is used (non-empty 'distrib_optim_sharding_type') and uses
-        # a non fully-reshardable format. For backward compatibility we also add it
-        # if `chained_optim_avoid_prefix` is False.
-        from .distrib_optimizer import DistributedOptimizer
-
-        should_add_prefix = (
-            "distrib_optim_sharding_type" in metadata
-            and metadata["distrib_optim_sharding_type"]
-            not in DistributedOptimizer.checkpoint_fully_reshardable_formats
-        ) or not metadata.get('chained_optim_avoid_prefix', False)
-
-        if len(self.chained_optimizers) == 1:
-            return self.chained_optimizers[0].sharded_state_dict(
-                model_sharded_state_dict, is_loading, **kwargs
-            )
-        else:
-            self._synchronize_steps()
-            sharded_state_dict = {}
-            for optimizer_idx, optimizer in enumerate(self.chained_optimizers):
-                optim_state_dict = optimizer.sharded_state_dict(
-                    model_sharded_state_dict, is_loading, **kwargs
-                )
-                if should_add_prefix:
-                    add_prefix_for_sharding(optim_state_dict, f'chained_{optimizer_idx}.')
-                sharded_state_dict[optimizer_idx] = optim_state_dict
-            return sharded_state_dict
 
     def load_state_dict(self, state_dict):
         # If there is only one optimizer, we read the state dict as a single optimizer.
@@ -2476,58 +2055,6 @@ class ChainedOptimizer(MegatronOptimizer):
         update_successful = False if should_skip_update else self.step_with_ready_grads()
 
         return update_successful, grad_norm, num_zeros_in_grad
-
-    def save_parameter_state(self, filename: str):
-        """Save the distributed parameter states of all optimizers to a file.
-
-        Args:
-            filename (str): path to save parameter state to.
-        """
-        if len(self.chained_optimizers) == 1:
-            self.chained_optimizers[0].save_parameter_state(filename)
-            return
-        save_states = False
-        states = []
-        for optimizer in self.chained_optimizers:
-            if hasattr(optimizer, 'get_parameter_state_dp_zero'):
-                state_dict = optimizer.get_parameter_state_dp_zero()
-
-                # Save checkpoint economically, only when DP rank = 0, state dict
-                # needs to be saved.
-                if optimizer.data_parallel_group.rank() == 0:
-                    states.append(state_dict)
-                    save_states = True
-                else:
-                    assert state_dict is None
-                    states.append(None)
-
-        if save_states:
-            torch.save(states, filename)
-
-    def load_parameter_state(self, filename: str, *, update_legacy_format: bool = False):
-        """Load the distributed parameter states of all optimizers from a file.
-
-        Args:
-            filename (str): path to load parameter state from.
-        """
-        if len(self.chained_optimizers) == 1:
-            self.chained_optimizers[0].load_parameter_state(
-                filename, update_legacy_format=update_legacy_format
-            )
-            return
-        states = None
-        for idx, optimizer in enumerate(self.chained_optimizers):
-            if not hasattr(optimizer, 'load_parameter_state_from_dp_zero'):
-                continue
-
-            # Lazy loading checkpoint, state dict is needed only when DP rank = 0.
-            if optimizer.data_parallel_group.rank() == 0 and states is None:
-                states = torch.load(filename)
-
-            state_dict = states[idx] if states else None
-            optimizer.load_parameter_state_from_dp_zero(
-                state_dict, update_legacy_format=update_legacy_format
-            )
 
     def _synchronize_steps(self):
         """

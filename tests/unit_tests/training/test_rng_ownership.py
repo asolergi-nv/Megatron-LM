@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from megatron.core.transformer import TransformerConfig
-from megatron.training import arguments, checkpointing, global_vars, initialize
+from megatron.training import arguments, global_vars, initialize
 from megatron.training.argument_utils import inference_cfg_container_from_args
 from megatron.training.config.common_config import RNGConfig
 from megatron.training.models import GPTModelConfig
@@ -221,67 +221,6 @@ def test_invalid_seed_rejected_by_container_validation(seed, run_config):
         run_config.validate()
     with pytest.raises(ValueError, match="positive integer"):
         initialize._set_random_seed(rng.seed)
-
-
-@pytest.mark.parametrize("dp_random", [False, True])
-def test_checkpoint_gather_uses_owner_without_global_args(monkeypatch, dp_random, run_config):
-    run_config.rng.data_parallel_random_init = dp_random
-    monkeypatch.setattr(checkpointing, "get_args", Mock(side_effect=AssertionError("args read")))
-    monkeypatch.setattr(checkpointing.torch.cuda, "get_rng_state", lambda: "cuda")
-    monkeypatch.setattr(
-        checkpointing.tensor_parallel,
-        "get_cuda_rng_tracker",
-        lambda: SimpleNamespace(get_states=lambda: {"model": "state"}),
-    )
-    monkeypatch.setattr(checkpointing, "get_pg_size", lambda group: 2)
-    monkeypatch.setattr(checkpointing, "get_pg_rank", lambda group: 0)
-    monkeypatch.setattr(checkpointing.torch.distributed, "is_initialized", lambda: True)
-    group = object()
-
-    def gather(output, state, *, group):
-        output[:] = [state, {"peer": "state"}]
-
-    collect = Mock(side_effect=gather)
-    monkeypatch.setattr(checkpointing.torch.distributed, "all_gather_object", collect)
-    state = checkpointing.get_rng_state("torch", group, group, dp_group=group, dp_cp_group=group)
-    assert len(state) == (2 if dp_random else 1)
-    assert collect.call_count == int(dp_random)
-    assert state[0]["cuda_rng_state"] == "cuda"
-
-
-@pytest.mark.parametrize("current_dp", [False, True])
-@pytest.mark.parametrize("saved_dp", [False, True])
-@pytest.mark.parametrize("saved_config_dp", [None, False, True])
-def test_checkpoint_policy_retains_current_run_precedence(
-    monkeypatch, current_dp, saved_dp, saved_config_dp, run_config
-):
-    args = _args_without_rng()
-    args.use_dist_ckpt = False
-    args.num_layers, args.hidden_size, args.num_attention_heads = 2, 32, 4
-    run_config.model = GPTModelConfig(
-        transformer=TransformerConfig(num_layers=2, hidden_size=32, num_attention_heads=4),
-        seq_length=16,
-        vocab_size=128,
-    )
-    checkpoint_args = Namespace(**vars(args), seed=123, data_parallel_random_init=saved_dp)
-    monkeypatch.setattr(checkpointing, "get_args", lambda: args)
-    monkeypatch.setattr(checkpointing, "get_checkpoint_version", lambda: 3.0)
-    rng = RNGConfig(seed=987, data_parallel_random_init=current_dp)
-    run_config.rng = rng
-    checkpoint_config = (
-        None if saved_config_dp is None else {"rng": {"data_parallel_random_init": saved_config_dp}}
-    )
-    effective_saved_dp = saved_dp if saved_config_dp is None else saved_config_dp
-    if current_dp and not effective_saved_dp:
-        with pytest.raises(AssertionError, match="data_parallel_random_init"):
-            checkpointing.check_checkpoint_args(
-                checkpoint_args, checkpoint_config=checkpoint_config
-            )
-    else:
-        checkpointing.check_checkpoint_args(checkpoint_args, checkpoint_config=checkpoint_config)
-    assert rng.seed == 987
-    assert rng.data_parallel_random_init == current_dp
-    assert not hasattr(args, "seed")
 
 
 def test_cached_logits_identity_uses_dataset_seed_not_legacy_args(monkeypatch, run_config):

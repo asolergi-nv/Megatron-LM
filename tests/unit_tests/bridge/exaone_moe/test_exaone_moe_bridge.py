@@ -234,7 +234,7 @@ def _as_distributed_checkpoint():
     from megatron.bridge.conversion import checkpoint as checkpoint_module
 
     with patch.object(
-        checkpoint_module.dist_checkpointing, "check_is_distributed_checkpoint", return_value=True
+        checkpoint_module, "find_checkpoint", side_effect=lambda path, step=None: path
     ):
         yield
 

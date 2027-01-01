@@ -617,23 +617,6 @@ class TestLLaVAModel:
         self.model.load_state_dict(torch.load(path))
 
     @pytest.mark.internal
-    def test_llm_only_checkpoint_sharded_key_mapping_is_load_only(self):
-        model = self._build_model(allow_llm_only_checkpoint=True)
-
-        save_state_dict = model.sharded_state_dict()
-        assert (
-            save_state_dict['language_model.embedding.word_embeddings.weight'].key
-            == 'language_model.embedding.word_embeddings.weight'
-        )
-
-        load_state_dict = model.sharded_state_dict(metadata={'load_from_llm_only_checkpoint': True})
-        assert (
-            load_state_dict['language_model.embedding.word_embeddings.weight'].key
-            == 'embedding.word_embeddings.weight'
-        )
-        assert 'vision_model.class_token' not in load_state_dict
-
-    @pytest.mark.internal
     def test_llm_only_checkpoint_allows_missing_vision_modules(self):
         model = self._build_model(allow_llm_only_checkpoint=True)
         language_state_dict = {

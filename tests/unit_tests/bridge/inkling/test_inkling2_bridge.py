@@ -280,18 +280,6 @@ def _save_run_config(checkpoint_dir: Path, model_config: Inkling2ModelConfig) ->
     ).to_yaml(str(checkpoint_dir / "run_config.yaml"))
 
 
-@pytest.fixture
-def config_only_checkpoint(monkeypatch):
-    """The run-config loader expects a torch_dist checkpoint; these tests exercise only its config path."""
-    from megatron.bridge.conversion import checkpoint as checkpoint_module
-
-    monkeypatch.setattr(
-        checkpoint_module.dist_checkpointing,
-        "check_is_distributed_checkpoint",
-        lambda *args, **kwargs: True,
-    )
-
-
 def _plain_fields(config, *, exclude: tuple[str, ...] = ()) -> dict:
     """Return the config fields that hold plain values, which compare across instances."""
     plain = (bool, int, float, str, tuple, list, dict, type(None), torch.dtype)

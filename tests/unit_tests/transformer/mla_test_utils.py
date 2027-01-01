@@ -5,10 +5,10 @@
 import os
 from copy import copy
 from dataclasses import replace
-from unittest import mock
 
 import pytest
 import torch
+from torch.distributed import checkpoint as dcp
 
 from megatron.core import parallel_state
 from megatron.core.models.common.embeddings.rope_utils import (
@@ -26,15 +26,10 @@ from megatron.core.transformer.multi_latent_attention import MLASelfAttention
 from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.utils import is_te_min_version, is_torch_min_version, unwrap_model
 from megatron.training.arguments import parse_args
-from megatron.training.checkpointing import load_checkpoint, save_checkpoint
 from megatron.training.global_vars import set_args
 from megatron.training.training import get_model
-from tests.unit_tests.dist_checkpointing import (
-    TempNamedDir,
-    init_basic_mock_args,
-    init_checkpointing_mock_args,
-)
-from tests.unit_tests.test_utilities import Utils, sync_checkpoint_config
+from tests.unit_tests.dist_checkpointing import TempNamedDir, init_basic_mock_args, model_tensors
+from tests.unit_tests.test_utilities import Utils
 from tests.unit_tests.transformer.packed_seq_test_utils import make_test_packed_seq_params
 
 
@@ -149,14 +144,7 @@ def check_mla_parallel_correctness(
             get_model(initialize_gpt_model, config=transformer_config, wrap_with_ddp=False)
         )
 
-        # Initialize args and save checkpoint
-        init_checkpointing_mock_args(mock_args, ckpt_dir, False)
-        mock_args.no_save_optim = True
-        mock_args.no_save_rng = True
-        mock_args.no_load_optim = True
-        mock_args.no_load_rng = True
-        sync_checkpoint_config(mock_args)
-        save_checkpoint(10, gpt_model, None, None, 0)
+        dcp.save(model_tensors(gpt_model), checkpoint_id=ckpt_dir)
 
         # Calculate baseline output
         attention = gpt_model[0].decoder.layers[0].self_attention
@@ -217,9 +205,7 @@ def check_mla_parallel_correctness(
         gpt_model = unwrap_model(
             get_model(initialize_gpt_model, config=transformer_config, wrap_with_ddp=False)
         )
-        with mock.patch('megatron.training.checkpointing.check_checkpoint_args'):
-            sync_checkpoint_config(mock_args)
-            load_checkpoint(gpt_model, None, None)
+        dcp.load(model_tensors(gpt_model), checkpoint_id=ckpt_dir)
 
         # Function to get tensor on this tp and cp rank
         cp_group = (

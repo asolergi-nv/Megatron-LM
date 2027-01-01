@@ -855,22 +855,37 @@ def _hybrid_model(
 
 
 def _unfused_keys(model, tensors):
-    """Use the checkpoint mappings for both parameter gradients and state dicts."""
-    mapped = tensors.copy()
-    for path, module in model.named_modules():
-        spec = getattr(module, "submodules_config", module)
-        for src, dst in getattr(spec, "sharded_state_dict_keys_map", {}).items():
-            prefix = f"{path}.{src}"
-            for key in tuple(mapped):
-                if key.startswith(prefix):
-                    mapped[f"{path}.{dst}" + key.removeprefix(prefix)] = mapped.pop(key)
-    assert len(mapped) == len(tensors)
+    """Compare the same weights before and after the norm moves into a fused read."""
+    mapped = {}
+    for key, value in tensors.items():
+        for src, dst in getattr(model, "_test_norm_names", {}).items():
+            if key.startswith(src):
+                key = dst + key.removeprefix(src)
+                break
+        assert key not in mapped
+        mapped[key] = value
     return mapped
 
 
 def _unfused_twin(fused, pattern, **options):
-    """Copy the fused weights using the unfused checkpoint keys."""
+    """Derive the norm pairs from the two training modules under test."""
     plain = _hybrid_model(pattern, **options, moe_shortcut_wide_residual_norm_fusion=False)
+    names = {}
+    for path, module in fused.named_modules():
+        if not isinstance(module, WriteReadNorm):
+            continue
+        parent, read = path.rsplit(".", 1)
+        if read == "shortcut_residual_read":
+            names[f"{path}.norm."] = f"{parent}.shortcut_pre_mlp_layernorm."
+            continue
+        spec = plain.get_submodule(parent).submodules_config
+        location = spec.get_input_layernorm_module()
+        if len(location) == 1:
+            names[f"{path}.norm."] = f"{parent}.{location[0]}."
+        else:
+            branch, projection = location
+            names[f"{path}.weight"] = f"{parent}.{branch}.{projection}.layer_norm_weight"
+    fused._test_norm_names = names
     plain.load_state_dict(_unfused_keys(fused, fused.state_dict()), strict=True)
     return plain
 
@@ -881,7 +896,7 @@ def _model_pair(pattern, **options):
 
 
 def _train_step(model, ids, *, positions=None, **kwargs):
-    """Return logits and gradients under the common checkpoint names."""
+    """Return logits and gradients under the unfused parameter names."""
     model.zero_grad(set_to_none=True)
     if positions is None:
         positions = torch.arange(ids.size(1), device=ids.device)[None]
@@ -1378,42 +1393,6 @@ def test_fusion_rejects_unsupported_config(overrides, message):
 def test_fusion_rejects_batch_first_mamba_mxfp8(model_parallel):
     with pytest.raises(ValueError, match="batch-first Mamba training"):
         _hybrid_model("-M-", hidden=2048, mamba_num_heads=32, mamba_state_dim=64, **MXFP8)
-
-
-def test_fusion_preserves_norm_checkpoints_and_optimizer_groups(model_parallel):
-    """Compare every distributed key (including TE state) and load a plain checkpoint."""
-
-    from megatron.core.optimizer import _get_param_groups, get_standard_config_overrides
-
-    def keys(model):
-        return {
-            v.key: getattr(v, "local_shape", None)
-            for v in model.sharded_state_dict().values()
-            if hasattr(v, "key")
-        }
-
-    fused, plain = _model_pair("M-G*EMEM-", hidden=256)
-    assert keys(fused) == keys(plain)
-    params = dict(fused.named_parameters())
-    weights = {
-        name: p
-        for name, p in _unfused_keys(fused, params).items()
-        if name not in params and name.endswith("weight")
-    }
-    assert len(weights) == 10  # Eight incoming reads and two shortcut router norms.
-    for multiplier in (None, 0.5):
-        config = OptimizerConfig(lr=0.1, rmsnorm_weight_decay_mult=multiplier)
-        groups = _get_param_groups([fused, plain], config, get_standard_config_overrides(config))
-        decay = {p: group["wd_mult"] for group in groups for p in group["params"]}
-        for name, weight in weights.items():
-            assert decay[weight] == decay[plain.get_parameter(name)] == (multiplier or 0.0)
-
-    with torch.no_grad():
-        for index, name in enumerate(weights, start=2):
-            plain.get_parameter(name).fill_(index)
-    fused.load_state_dict(plain.state_dict(), strict=True)
-    for name, weight in weights.items():
-        torch.testing.assert_close(weight, plain.get_parameter(name))
 
 
 @pytest.mark.parametrize("optimized", [False, True], ids=["training", "inference"])

@@ -15,7 +15,6 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.transformer.utils import sharded_state_dict_default
 
 RADIO_ENCODER_MODULE_NAME = "radio_encoder"
 
@@ -101,14 +100,3 @@ class RADIOEncoderWrapper(MegatronModule):
             else:
                 embeddings = pixel_shuffle(embeddings, scale_factor=0.5)
         return embeddings
-
-    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-        """Delegate checkpoint serialization while preserving child module prefixes."""
-        # Param-less wrapper: delegate straight to the child so checkpoint keys keep
-        # the ``radio_model.`` prefix without the base-class tp/dp_cp_group machinery.
-        sharded_sd = {}
-        for name, child in self.named_children():
-            sharded_sd.update(
-                sharded_state_dict_default(child, f"{prefix}{name}.", sharded_offsets, metadata)
-            )
-        return sharded_sd

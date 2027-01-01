@@ -11,7 +11,6 @@ from megatron.core.model_parallel_config import ModelParallelConfig
 from megatron.core.ops.norm.torch_norm import LayerNormInterface
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayer
-from megatron.core.transformer.utils import make_sharded_tensors_for_checkpoint
 from megatron.core.typed_torch import copy_signature
 from megatron.core.utils import log_single_rank
 
@@ -176,23 +175,6 @@ class Linear(torch.nn.Linear):
                 setattr(param, "sequence_parallel", self.config.sequence_parallel)
                 if parallel_mode == "duplicated":
                     setattr(param, "tensor_model_parallel", False)
-
-    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-        """Sharding along axis 0, bias sharded"""
-        state_dict = self.state_dict(prefix="", keep_vars=True)
-
-        for k, v in state_dict.items():
-            if "_amax" in k or "_scale" in k:
-                if v.ndim == 0:
-                    state_dict[k] = v.view(1)
-        sharded_state_dict = make_sharded_tensors_for_checkpoint(
-            state_dict,
-            prefix,
-            sharded_offsets=sharded_offsets,
-            tp_group=self.tp_group,
-            dp_cp_group=metadata['dp_cp_group'],
-        )
-        return sharded_state_dict
 
     def forward(self, x):
         """Forward."""

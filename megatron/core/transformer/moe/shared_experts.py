@@ -11,7 +11,6 @@ import torch
 import torch.nn.functional as F
 
 from megatron.core.activations import situ_glu, tanh_soft_clamp
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.te_quantization import te_supports_save_original_input
 from megatron.core.extensions.transformer_engine import (
     HAVE_TE,
@@ -36,11 +35,7 @@ from megatron.core.transformer.mlp import MLP, MLPSubmodules
 from megatron.core.transformer.moe.moe_utils import ProcessGroupCollection
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.typed_torch import apply_module
-from megatron.core.utils import (
-    is_te_min_version,
-    is_torch_min_version,
-    make_sharded_tensor_for_checkpoint,
-)
+from megatron.core.utils import is_te_min_version, is_torch_min_version
 
 if HAVE_TE:
     import transformer_engine as te
@@ -219,26 +214,6 @@ class SharedExpertMLP(MLP):
             gate_score = torch.nn.functional.sigmoid(logits)
             output = output * gate_score
         return output
-
-    def sharded_state_dict(
-        self, prefix: str = '', sharded_offsets: tuple = (), metadata: Optional[dict] = None
-    ) -> ShardedStateDict:
-        """Gets sharded state dict."""
-        sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
-        if self.use_shared_expert_gate:
-            name = 'gate_weight'
-            state_dict = self.state_dict(prefix='', keep_vars=True)
-            sub_sd = {
-                f'{prefix}{name}': make_sharded_tensor_for_checkpoint(
-                    state_dict[name],
-                    f'{prefix}{name}',
-                    prepend_offsets=sharded_offsets,
-                    tp_group=self.tp_group,
-                    dp_cp_group=metadata['dp_cp_group'],
-                )
-            }
-            sharded_state_dict.update(sub_sd)
-        return sharded_state_dict
 
     def wait_current_stream(self):
         """Wait for the current stream to complete."""

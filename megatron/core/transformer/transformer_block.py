@@ -10,8 +10,6 @@ import torch
 from torch import Tensor
 
 from megatron.core import parallel_state, tensor_parallel
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict
-from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.enums import Fp8Recipe
 from megatron.core.extensions.transformer_engine import HAVE_TE
 from megatron.core.fp8_utils import is_first_last_bf16_layer
@@ -37,7 +35,6 @@ from megatron.core.transformer.transformer_layer import (
     BaseTransformerLayer,
     get_transformer_layer_offset,
 )
-from megatron.core.transformer.utils import sharded_state_dict_default
 from megatron.core.typed_torch import apply_module, not_none
 from megatron.core.utils import (
     WrappedTensor,
@@ -794,94 +791,3 @@ class TransformerBlock(GraphableMegatronModule, MegatronModule):
             return hidden_states, intermediate_hidden_states
 
         return hidden_states
-
-    def sharded_state_dict(
-        self, prefix: str = '', sharded_offsets: tuple = (), metadata: dict = None
-    ) -> ShardedStateDict:
-        """
-        Generate a sharded state dictionary for the transformer block.
-
-        Args:
-            prefix (str, optional): Prefix to be added to all keys in the state dict.
-                Defaults to an empty string.
-            sharded_offsets (tuple, optional): Tuple of sharding offsets.
-            metadata (dict, optional): Additional metadata for sharding.
-                Can specify if layers are non-homogeneous. Defaults to None.
-
-        Returns:
-            ShardedStateDict: A dictionary containing the sharded state of the model.
-        """
-        assert not sharded_offsets, "Unexpected sharded offsets"
-        # TODO: remove multiple non_homogeneous_layers=True assignments
-        #  once non_homogeneous_layers=False support is dropped
-        non_homogeneous_layers = metadata is not None and metadata.get(
-            'non_homogeneous_layers', False
-        )
-        if self.config.hetereogenous_dist_checkpoint:
-            non_homogeneous_layers = True
-
-        if isinstance(self.config.moe_layer_freq, int):
-            if self.config.moe_layer_freq > 1:
-                non_homogeneous_layers = True
-        elif isinstance(self.config.moe_layer_freq, list):
-            non_homogeneous_layers = True
-
-        if isinstance(self.config.linear_attention_freq, int):
-            if self.config.linear_attention_freq > 1:
-                non_homogeneous_layers = True
-        elif isinstance(self.config.linear_attention_freq, list):
-            non_homogeneous_layers = True
-
-        if self.config.heterogeneous_block_specs:
-            non_homogeneous_layers = True
-
-        singleton_local_shards = (metadata or {}).get('singleton_local_shards', False)
-        if singleton_local_shards:
-            if metadata is not None and metadata.get('non_homogeneous_layers') is False:
-                # non_homogeneous_layers=False was set explicitly - emit an override warning
-                logger.warning(
-                    'non_homogeneous_layers=False is deprecated.'
-                    ' Setting non_homogeneous_layers=True.'
-                )
-            non_homogeneous_layers = True
-
-        sharded_state_dict = {}
-
-        layer_prefix = f'{prefix}layers.'
-        num_layers = self.config.num_layers
-        for layer in self.layers:
-            offset = get_transformer_layer_offset(
-                self.config, self.vp_stage, get_pg_rank(self.pg_collection.pp)
-            )
-
-            global_layer_offset = layer.layer_number - 1  # self.layer_number starts at 1
-            state_dict_prefix = f'{layer_prefix}{global_layer_offset - offset}.'  # module list index in TransformerBlock # pylint: disable=line-too-long
-            if non_homogeneous_layers:
-                sharded_prefix = f'{layer_prefix}{global_layer_offset}.'
-                sharded_pp_offset = []
-            else:
-                sharded_prefix = layer_prefix
-                sharded_pp_offset = [
-                    (0, global_layer_offset, num_layers)
-                ]  # PP sharding offset for ShardedTensors
-            layer_sharded_state_dict = layer.sharded_state_dict(
-                state_dict_prefix, sharded_pp_offset, metadata
-            )
-            replace_prefix_for_sharding(layer_sharded_state_dict, state_dict_prefix, sharded_prefix)
-
-            sharded_state_dict.update(layer_sharded_state_dict)
-
-        # Add modules other than self.layers
-        for name, module in self.named_children():
-            if not module is self.layers:
-                sharded_state_dict.update(
-                    sharded_state_dict_default(
-                        module,
-                        f'{prefix}{name}.',
-                        sharded_offsets,
-                        metadata,
-                        tp_group=self.tp_group,
-                    )
-                )
-
-        return sharded_state_dict

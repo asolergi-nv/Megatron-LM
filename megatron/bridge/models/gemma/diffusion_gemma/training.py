@@ -67,8 +67,6 @@ def pretrain_diffusion_gemma(
         raise ValueError(
             "DiffusionGemma examples have different prompt widths; use eval_micro_batch_size=1"
         )
-    if config.checkpoint.ckpt_format != "torch_dist":
-        raise ValueError("DiffusionGemma training supports torch_dist checkpoints")
     data.validate()
     transformer = config.model.transformer
     if transformer.max_seq_length_per_sample is None:

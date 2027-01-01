@@ -31,8 +31,6 @@ from megatron.bridge.models.qwen.qwen35.qwen35_vl_config import (
     Qwen35VLModelConfig,
     Qwen35VLTransformerConfig,
 )
-from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
-from megatron.core.dist_checkpointing.mapping import ShardedTensor
 from megatron.core.transformer.layer_interface import AuxInputs
 from megatron.core.transformer.multi_token_prediction import (
     MultiTokenPredictionBlock,
@@ -164,9 +162,7 @@ class TestQwen35VLModelConfig:
         with safe_yaml_representers():
             (tmp_path / "run_config.yaml").write_text(yaml.safe_dump({"model": serialized}))
 
-        save_config(
-            CheckpointingConfig(sharded_backend="torch_dist", sharded_backend_version=1), tmp_path
-        )
+        (tmp_path / ".metadata").touch()
         restored, _ = load_model_config(str(tmp_path))
 
         assert isinstance(restored, Qwen35VLModelConfig)
@@ -358,24 +354,3 @@ def test_vl_mtp_uses_shifted_tokens_at_image_positions():
 
     torch.testing.assert_close(output[3:, 0, 0], torch.tensor([2.0, 3.0, 0.0, 3.0, 0.0, 0.0]))
     torch.testing.assert_close(output[:3], composed)
-
-
-@pytest.mark.parametrize("pre_process", [False, True])
-def test_vl_tied_mtp_checkpoint_uses_embedding_on_last_pipeline_stage(pre_process):
-    model = Qwen35VLHybridLanguageModel.__new__(Qwen35VLHybridLanguageModel)
-    torch.nn.Module.__init__(model)
-    model.mtp_process = True
-    model.pre_process = pre_process
-    model.post_process = True
-    embedding_key = "language_model.embedding.word_embeddings.weight"
-    output_key = "language_model.output_layer.weight"
-    embedding = ShardedTensor.from_rank_offsets(embedding_key, torch.ones(2, 2))
-    state = {
-        embedding_key: embedding,
-        output_key: ShardedTensor.from_rank_offsets(output_key, torch.ones(2, 2)),
-    }
-
-    model.tie_embeddings_and_output_weights_state_dict(state, output_key, embedding_key)
-
-    assert state[embedding_key] is embedding
-    assert (output_key in state) is pre_process

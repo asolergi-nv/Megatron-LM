@@ -65,11 +65,7 @@ from megatron.core.transformer.transformer_layer import (
     TransformerLayer,
     TransformerLayerSubmodules,
 )
-from megatron.core.transformer.utils import (
-    ensure_metadata_has_dp_cp_group,
-    make_sharded_tensors_for_checkpoint,
-)
-from megatron.core.utils import divide, get_tensor_model_parallel_group_if_none
+from megatron.core.utils import divide
 
 if TYPE_CHECKING:
     from megatron.bridge.models.beam.beam_config import BeamTransformerConfig
@@ -438,25 +434,6 @@ class AttentionOutputGateBias(MegatronModule):
     def forward(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         """Apply the gate after this module's parameter-gather hooks have run."""
         return cast(torch.Tensor, apply_output_gate(x, gate, self.bias))
-
-    def sharded_state_dict(
-        self,
-        prefix: str = "",
-        sharded_offsets: Tuple[Tuple[int, int, int], ...] = (),
-        metadata: Optional[dict] = None,
-    ):
-        """Shard ``bias`` along dim 0 across tensor-parallel ranks."""
-        state_dict = self.state_dict(prefix="", keep_vars=True)
-        metadata = ensure_metadata_has_dp_cp_group(metadata)
-        return make_sharded_tensors_for_checkpoint(
-            state_dict,
-            prefix,
-            {"bias": 0},
-            sharded_offsets,
-            tp_group=get_tensor_model_parallel_group_if_none(self.tp_group),
-            dp_cp_group=metadata["dp_cp_group"],
-        )
-
 
 class BeamSelfAttention(SelfAttention):
     """``SelfAttention`` whose output gate carries a per-head bias.
@@ -861,7 +838,6 @@ def beam_hybrid_stack_spec(config) -> ModuleSpec:
                 mlp=dense.mlp,
                 mlp_bda=dense.mlp_bda,
                 post_mlp_layernorm=TENorm,
-                sharded_state_dict_keys_map=dense.sharded_state_dict_keys_map,
             ),
         ),
     )

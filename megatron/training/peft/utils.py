@@ -2,12 +2,10 @@
 
 """Target matching, recompute, initialization, and checkpoint utilities for PEFT."""
 
-import os
 from fnmatch import fnmatchcase
 
 import torch
 
-from megatron.core.transformer.peft.expert_adapters import GroupedExpertLinearAdapter
 from megatron.core.transformer.peft.wrappers import AdapterWrapper
 from megatron.core.utils import unwrap_model
 
@@ -84,7 +82,9 @@ def prepare_lora_model(model, *, config):
     if not isinstance(chunks, list):
         chunks = [chunks]
     pg_collection = chunks[0].pg_collection
-    load_base_weights(chunks, config.checkpoint.pretrained_checkpoint, pg_collection)
+    from megatron.training.checkpointing import load_weights
+
+    load_weights(chunks, config.checkpoint.pretrained_checkpoint)
     apply_lora(chunks, config.model.peft, pg_collection=pg_collection)
     optimizer = getattr(config, "optimizer", None)
     if optimizer is not None and optimizer.optimizer in ("muon_h", "muon_ht"):
@@ -99,91 +99,3 @@ def prepare_lora_model(model, *, config):
 
 
 # ================= checkpoint utilities =================
-
-
-def adapter_checkpoint_exists(checkpoint, checkpointing_context):
-    """Check persistent and non-persistent resume sources, never the pretrained base."""
-    from megatron.training.checkpointing import (
-        _NON_PERSISTENT_CKPT_SUBDIR,
-        _get_non_persistent_iteration,
-        checkpoint_exists,
-    )
-
-    # The normal loader can select an explicit iteration without a latest tracker.
-    if checkpoint.ckpt_step or checkpoint_exists(checkpoint.load):
-        return True
-    directory = checkpoint.non_persistent_global_ckpt_dir
-    if directory is None and checkpoint.load is not None:
-        directory = os.path.join(checkpoint.load, _NON_PERSISTENT_CKPT_SUBDIR)
-    if checkpoint.non_persistent_ckpt_type == "global" and directory is None:
-        return False
-    return _get_non_persistent_iteration(directory, checkpoint, checkpointing_context) != -1
-
-
-def checkpoint_kwargs(model, config):
-    """Select trainable state without retaining a second configuration object.
-
-    The checkpoint layer also retains persistent router balancing buffers. Base keys
-    are unchanged by Core's adapter wrappers, so remove only their runtime wrapper
-    components when selecting any additional trainable base parameters.
-    """
-    if getattr(config.model, "peft", None) is None:
-        return {}
-    chunks = unwrap_model(model)
-    if not isinstance(chunks, list):
-        chunks = [chunks]
-    names = {
-        name.replace("to_wrap.", "")
-        for chunk in chunks
-        for name, parameter in chunk.named_parameters()
-        if parameter.requires_grad
-    }
-    fp8_modules = {
-        ".".join(part for part in name.split(".") if part != "to_wrap")
-        for chunk in chunks
-        for name, module in chunk.named_modules()
-        if hasattr(module, "fp8_meta") or isinstance(module, GroupedExpertLinearAdapter)
-    }
-
-    def select(key):
-        # Frozen FP8 layers still update delayed-scaling history during the
-        # adapter run. Reloading that history from the base would reset it.
-        if "_extra_state" in key:
-            if config.model.transformer.fp8 is None:
-                return False
-            parent, _, leaf = key.rpartition(".")
-            # TE grouped linears use _extra_state, _extra_state1, ... . Do not
-            # include dummy Core-linear entries: their expert replicas can collide.
-            return (
-                parent in fp8_modules and leaf.startswith("_extra_state")
-            ) or leaf == "_fused_extra_state"
-        return key in names or ".adapter." in key or key.startswith("adapter.")
-
-    return {"adapter_key_filter": select}
-
-
-def load_base_weights(model, path, pg_collection):
-    """Load frozen base weights before adapters exist, without changing run policy."""
-    from megatron.training.checkpointing import checkpoint_exists, load_checkpoint
-
-    if not checkpoint_exists(path):
-        raise FileNotFoundError(f"PEFT base checkpoint was not found: {path}")
-    load_checkpoint(
-        model,
-        None,
-        None,
-        load_dir=path,
-        pretrained_checkpoint=None,
-        finetune=True,
-        load_optim=False,
-        load_rng=False,
-        restore_training_state=False,
-        record_finetune=False,
-        ckpt_step=None,
-        non_persistent_ckpt_type=None,
-        tp_group=pg_collection.tp,
-        pp_group=pg_collection.pp,
-        dp_cp_group=pg_collection.dp_cp,
-        dp_group=pg_collection.dp,
-        expt_dp_group=pg_collection.expt_dp,
-    )

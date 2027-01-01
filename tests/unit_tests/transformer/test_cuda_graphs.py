@@ -3174,7 +3174,6 @@ class TestHybridLayerPairCudaGraph:
                 weight_decay=0.0,
             ),
             models,
-            use_gloo_process_groups=False,
         )
         module_names = {
             module: f"{chunk}.{name}"

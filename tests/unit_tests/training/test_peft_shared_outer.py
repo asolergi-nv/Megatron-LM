@@ -8,8 +8,6 @@ import pytest
 import torch
 from torch.nn import functional as F
 
-from megatron.core import dist_checkpointing
-from megatron.core.dist_checkpointing.mapping import ShardedTensorFactory
 from megatron.core.optimizer import OptimizerConfig
 from megatron.core.optimizer.optimizer import FP32Optimizer
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -72,7 +70,7 @@ def test_ep_shared_adapters_count_once_in_gradient_and_parameter_norms(run_confi
         Utils.destroy_model_parallel()
 
 
-def test_shared_expert_gradients_and_checkpoint_with_empty_rank(tmp_path_dist_ckpt, monkeypatch):
+def test_shared_expert_gradients_with_empty_rank(tmp_path_dist_ckpt, monkeypatch):
     if Utils.world_size < 2:
         pytest.skip("Requires two expert-parallel ranks")
     Utils.initialize_model_parallel(expert_model_parallel_size=2, expert_tensor_parallel_size=1)
@@ -126,24 +124,6 @@ def test_shared_expert_gradients_and_checkpoint_with_empty_rank(tmp_path_dist_ck
         torch.testing.assert_close(adapter.linear_out.weight.grad, b.grad)
         torch.optim.SGD(adapter.parameters(), lr=0.01).step()
 
-        metadata = {"dp_cp_group": groups.expt_dp}
-        state = adapter.sharded_state_dict(metadata=metadata)
-        for name in ("linear_in.weight", "linear_out.weight"):
-            assert isinstance(state[name], ShardedTensorFactory)
-            assert all(shard.global_shape[0] == 4 for shard in state[name].build())
-        saved = {name: p.detach().clone() for name, p in adapter.named_parameters()}
-        expected_after_step = adapter(x).detach()
-        dist_checkpointing.save(state, str(tmp_path_dist_ckpt))
-        with torch.no_grad():
-            for parameter in adapter.parameters():
-                parameter.zero_()
-        loaded = dist_checkpointing.load(
-            adapter.sharded_state_dict(metadata=metadata), str(tmp_path_dist_ckpt)
-        )
-        adapter.load_state_dict(loaded)
-        for name, parameter in adapter.named_parameters():
-            torch.testing.assert_close(parameter, saved[name], rtol=0, atol=0)
-        torch.testing.assert_close(adapter(x), expected_after_step, rtol=0, atol=0)
     finally:
         torch.set_float32_matmul_precision(precision)
         Utils.destroy_model_parallel()
@@ -151,7 +131,7 @@ def test_shared_expert_gradients_and_checkpoint_with_empty_rank(tmp_path_dist_ck
 
 @pytest.mark.parametrize("input_is_parallel", [False, True])
 @pytest.mark.parametrize("empty_rank", [False, True])
-def test_shared_outer_gradients_and_checkpoint(
+def test_shared_outer_gradients(
     input_is_parallel, empty_rank, tmp_path_dist_ckpt, monkeypatch
 ):
     if Utils.world_size < 2:
@@ -232,20 +212,5 @@ def test_shared_outer_gradients_and_checkpoint(
 
         expected_after_step = adapter(x, splits).detach()
         saved = {name: p.detach().clone() for name, p in adapter.named_parameters()}
-        state = adapter.sharded_state_dict()
-        shared_key = "linear_out.weight" if input_is_parallel else "linear_in.weight"
-        assert state[shared_key].global_shape == shared.shape
-        if not input_is_parallel:
-            assert isinstance(state["linear_out.weight"], ShardedTensorFactory)
-        dist_checkpointing.save(state, str(tmp_path_dist_ckpt))
-        with torch.no_grad():
-            for param in adapter.parameters():
-                param.zero_()
-        loaded = dist_checkpointing.load(adapter.sharded_state_dict(), str(tmp_path_dist_ckpt))
-        for name, param in adapter.named_parameters():
-            torch.testing.assert_close(loaded[name], saved[name], rtol=0, atol=0)
-            with torch.no_grad():
-                param.copy_(loaded[name])
-        torch.testing.assert_close(adapter(x, splits), expected_after_step, rtol=0, atol=0)
     finally:
         Utils.destroy_model_parallel()

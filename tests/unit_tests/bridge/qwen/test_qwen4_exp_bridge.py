@@ -47,7 +47,6 @@ from megatron.bridge.models.qwen.qwen4_exp.qwen4_exp_config import (
     Qwen4ExpTransformerConfig,
     Qwen4ExpVLModelConfig,
 )
-from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
 from megatron.training.config.utils import serialize_value
 from megatron.training.config.yaml_utils import safe_yaml_representers
 
@@ -292,9 +291,7 @@ class TestMegatronBridgeCheckpointPaths:
         ] = f"{self.PACKAGE}.model_config.Qwen4ExpTransformerConfig"
         with safe_yaml_representers():
             (tmp_path / "run_config.yaml").write_text(yaml.safe_dump({"model": serialized}))
-        save_config(
-            CheckpointingConfig(sharded_backend="torch_dist", sharded_backend_version=1), tmp_path
-        )
+        (tmp_path / ".metadata").touch()
 
         restored, _ = load_model_config(str(tmp_path))
 

@@ -55,7 +55,6 @@ from megatron.core.optimizer_param_scheduler import (
     param_group_override_to_tuple,
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.transformer.fsdp_dtensor_checkpoint import get_global_unique_param_name
 
 from ..distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallelV2
 from ..distributed.param_and_grad_buffer import _ParamAndGradBuffer
@@ -72,7 +71,7 @@ from .emerging_optimizers import (
     _create_emerging_optimizer,
     _create_fsdp_emerging_optimizer,
 )
-from .fully_sharded_optimizer import FullyShardedChainedOptimizer, FullyShardedOptimizer
+from .fully_sharded_optimizer import FullyShardedOptimizer
 from .grad_scaler import ConstantGradScaler, DynamicGradScaler
 from .layer_wise_optimizer import LayerWiseDistributedOptimizer, is_managed_by_layer_wise_optimizer
 from .optimizer import (
@@ -369,7 +368,6 @@ def _get_param_groups(
     # Map (pg_overrides, is_expert_parallel, is_dsa_indexer, is_expert) to params; ``is_expert``
     # stays None unless ``expert_param_fn`` is given.
     params_map = {}
-    model_order: Dict[int, int] = {}
 
     for model_chunk in model_chunks:
         for name, param in model_chunk.named_parameters():
@@ -404,14 +402,9 @@ def _get_param_groups(
             if key not in params_map:
                 params_map[key] = []
             params_map[key].append(param)
-            # Position in the model's own parameter order, which is the order the groups
-            # that preceded the indexer split were filled in. Kept to reconstruct the
-            # numbering such a checkpoint used; see _tag_pre_split_param_index.
-            model_order[id(param)] = len(model_order)
 
-    # Distributed checkpoint requires all ranks to have the same param groups,
-    # so we need to align the param groups across ranks, otherwise we may have
-    # runtime error when loading the checkpoint or numerical error when resuming training.
+    # Align runtime parameter groups across ranks, including ranks with no parameters
+    # in a particular group. Checkpoint group keys are independent of this order.
     # Each rank also reports its parameter norm check state (see ParamNormCheck).
     params_key = list(params_map.keys())
     norm_state = param_norm_check.exchange_state() if param_norm_check is not None else None
@@ -437,8 +430,6 @@ def _get_param_groups(
             key[2] if len(key) > 2 else False,
             bool(key[3]) if len(key) > 3 else False,
         )
-
-    _tag_pre_split_param_index(params_map, params_key, model_order, _key_order)
 
     for key in sorted(params_key, key=_key_order):
         param_override_tuple, is_expert_parallel = key[0], key[1]
@@ -488,49 +479,6 @@ def _get_param_groups(
         param_groups.append(param_group)
 
     return param_groups
-
-
-def _tag_pre_split_param_index(params_map, params_key, model_order, key_order) -> None:
-    """Tag each parameter with the index it had before the indexer got its own group.
-
-    Torch identifies a parameter in a saved state dict by its position once the groups are
-    flattened in order, so splitting a group renumbers everything after the split point and a
-    checkpoint written earlier no longer lines up. Pairing the two needs the old number, and
-    it cannot be worked out when the checkpoint is read: the optimizer holds no reference to
-    the model by then, and the saved state carries integers rather than names.
-
-    Here both halves are available. ``key_order`` is the order the groups were laid out in,
-    and ``model_order`` is the order the parameters were walked in -- which is the order a
-    single group was filled. Collapsing ``is_dsa_indexer`` out of the key merges the groups
-    that used to be one, and sorting their members by model order reproduces the interleaving
-    of indexer and backbone parameters that the old group had.
-
-    Numbered separately for expert-parallel and dense parameters (and, under hybrid
-    dense/expert Muon modes, for routed-expert and dense parameters), because those go to
-    different optimizers and torch numbers from zero within each.
-
-    The index is written onto the parameter rather than onto the group, so it stays out of the
-    checkpoint: it describes the model in front of us, not anything that was saved.
-    """
-    collapsed = {}
-    for key in params_key:
-        # The routed-expert element (hybrid dense/expert Muon) is kept: its groups go to a
-        # separate base optimizer, which numbers its parameters from zero on its own.
-        is_expert = key[3] if len(key) > 3 else None
-        collapsed.setdefault((key[0], key[1], is_expert), []).append(key)
-
-    for optimizer_key in sorted({(k[1], bool(k[2])) for k in collapsed}):
-        subset = [k for k in collapsed if (k[1], bool(k[2])) == optimizer_key]
-        next_index = 0
-        # (param_override_tuple, is_expert_parallel, is_expert) ordered exactly as _key_order
-        # would, with the is_dsa_indexer element absent -- which is the ordering of the groups
-        # that preceded the split.
-        for collapsed_key in sorted(subset, key=lambda k: key_order((k[0], k[1], False, k[2]))):
-            members = [p for key in collapsed[collapsed_key] for p in params_map.get(key, [])]
-            members.sort(key=lambda param: model_order[id(param)])
-            for param in members:
-                param.pre_split_param_index = next_index
-                next_index += 1
 
 
 def _is_routed_expert_param(param: torch.nn.Parameter) -> bool:
@@ -633,8 +581,6 @@ def _get_megatron_optimizer_based_on_param_groups(
     per_model_buffers: Optional[Dict[int, List[_ParamAndGradBuffer]]] = None,
     model_parallel_group: Optional[torch.distributed.ProcessGroup] = None,
     data_parallel_group: Optional[torch.distributed.ProcessGroup] = None,
-    data_parallel_group_gloo: Optional[torch.distributed.ProcessGroup] = None,
-    data_parallel_group_idx: Optional[int] = None,
     intra_dist_opt_group: Optional[torch.distributed.ProcessGroup] = None,
     distributed_optimizer_instance_id: Optional[int] = 0,
     pg_collection: Optional[ProcessGroupCollection] = None,
@@ -649,10 +595,6 @@ def _get_megatron_optimizer_based_on_param_groups(
         per_model_buffers (dict, optional): buffers for distributed optimizer. Defaults to None.
         data_parallel_group (torch.distributed.ProcessGroup, optional): data-parallel group for
             distributed optimizer. Defaults to None.
-        data_parallel_group_gloo (torch.distributed.ProcessGroup, optional): gloo data-parallel
-            group for distributed optimizer. Defaults to None.
-        data_parallel_group_idx (int, optional): data-parallel group index for distributed
-            optimizer. Defaults to None.
         distributed_optimizer_instance_id (int, optional): Distributed optimizer instance. Defaults
             0.
         param_norm_check (ParamNormCheck, optional): get_megatron_optimizer's setup check,
@@ -842,8 +784,6 @@ def _get_megatron_optimizer_based_on_param_groups(
             model_chunks=model_chunks,
             per_model_buffers=per_model_buffers,
             data_parallel_group=data_parallel_group,
-            data_parallel_group_gloo=data_parallel_group_gloo,
-            data_parallel_group_idx=data_parallel_group_idx,
             distributed_optimizer_instance_id=distributed_optimizer_instance_id,
             param_norm_check=param_norm_check,
         )
@@ -933,7 +873,6 @@ def _get_megatron_emerging_optimizer(
     config_overrides: Optional[Dict[ParamKey, Any]] = None,
     pg_collection: Optional[ProcessGroupCollection] = None,
     param_group_process_group: Optional[torch.distributed.ProcessGroup] = None,
-    use_gloo_process_groups: bool = True,
     param_norm_check: Optional[ParamNormCheck] = None,
 ) -> MegatronOptimizer:
     """Build an emerging optimizer (e.g. Muon) for the given model chunks.
@@ -1112,7 +1051,7 @@ def _get_megatron_emerging_optimizer(
         if groups
     ):
         distopt_process_groups = ProcessGroupCollection.setup_process_groups_for_optimizer(
-            pg_collection, model_chunks, use_gloo_process_groups=use_gloo_process_groups
+            pg_collection, model_chunks
         )
         # DistOpt should only manage non-LayerWise buffers (those holding
         # embeddings, biases, layernorm, etc.). Filter out the LayerWise
@@ -1199,25 +1138,13 @@ def _get_megatron_emerging_optimizer(
                 # Route non-emerging params (adam/lion) through a real DistributedOptimizer
                 # (byte-level sharding) instead of stuffing them inside LayerWise. Expert
                 # params shard over the expert data-parallel group, as in the standard
-                # (non-layer-wise) optimizer path, including its Gloo checkpoint groups.
+                # (non-layer-wise) optimizer path.
                 mp_group_name, dp_group_name = (
                     ('expt_tp_pp_with_egtp_remat_group', 'intra_expt_dp_group')
                     if is_expert_parallel
                     else ('mp_group', 'intra_dp_cp_group')
                 )
                 distopt_model_parallel_group = distopt_process_groups[mp_group_name]
-                distopt_data_parallel_group_gloo = distopt_process_groups[f'{dp_group_name}_gloo']
-                if (
-                    is_expert_parallel
-                    and use_gloo_process_groups
-                    and distopt_data_parallel_group_gloo is None
-                    and not ProcessGroupCollection.is_gtp_remat_active(distopt_process_groups)
-                ):
-                    raise ValueError(
-                        "use_gloo_process_groups=True requires pg_collection.intra_expt_dp_gloo "
-                        "for the expert parameters. Build the job with Gloo process groups or "
-                        "pass use_gloo_process_groups=False."
-                    )
                 fallback_config.use_distributed_optimizer = True
                 result = _get_megatron_optimizer_based_on_param_groups(
                     config=fallback_config,
@@ -1226,8 +1153,6 @@ def _get_megatron_emerging_optimizer(
                     per_model_buffers=distopt_per_model_buffers[is_expert_parallel],
                     model_parallel_group=distopt_model_parallel_group,
                     data_parallel_group=distopt_process_groups[dp_group_name],
-                    data_parallel_group_gloo=distopt_data_parallel_group_gloo,
-                    data_parallel_group_idx=get_pg_rank(distopt_model_parallel_group),
                     intra_dist_opt_group=distopt_process_groups['intra_dist_opt_group'],
                     pg_collection=pg_collection,
                     param_norm_check=param_norm_check,
@@ -1355,7 +1280,7 @@ def _get_megatron_fsdp_emerging_optimizer(
             # ChainedOptimizer asserts that all sub-optimizers share the top-level config.
             optimizer.config = config
         optimizers.append(optimizer)
-    return FullyShardedChainedOptimizer(optimizers)
+    return ChainedOptimizer(optimizers)
 
 
 def _clear_high_precision_initializers(model_chunks: List[MegatronModule]) -> None:
@@ -1376,9 +1301,7 @@ def get_megatron_optimizer(
     config: OptimizerConfig,
     model_chunks: List[MegatronModule],
     config_overrides: Optional[Dict[ParamKey, ParamGroupOverride]] = None,
-    use_gloo_process_groups: bool = True,
     pg_collection: Optional[ProcessGroupCollection] = None,
-    dump_param_to_param_group_map: Optional[str] = None,
     param_group_process_group: Optional[torch.distributed.ProcessGroup] = None,
     *,
     param_norm_recipe: Optional[Callable[[torch.nn.Module], Iterable[ParamNormConstraint]]] = None,
@@ -1396,10 +1319,7 @@ def get_megatron_optimizer(
         config_overrides (Optional[Dict[ParamKey, OptimizerConfig]]): optional dictionary of
             optimizer configuration objects to override default optimizer behavior for different
             subsets of parameters (identified by ParamKey).
-        use_gloo_process_groups (bool): if false, disable use of Gloo process groups
-            in underlying Megatron optimizers.
         pg_collection: Optional unified process group for distributed training.
-        dump_param_to_param_group_map (Optional[str]): path to dump parameter to param group map.
         param_group_process_group (Optional[torch.distributed.ProcessGroup]): group whose ranks
             must construct aligned optimizer parameter groups. ``None`` preserves WORLD alignment.
             With a parameter norm recipe, it must contain every group that reduces, copies or
@@ -1499,7 +1419,6 @@ def get_megatron_optimizer(
             config_overrides=config_overrides,
             pg_collection=pg_collection,
             param_group_process_group=param_group_process_group,
-            use_gloo_process_groups=use_gloo_process_groups,
             param_norm_check=param_norm_check,
         )
         param_norm_check.validate()
@@ -1526,7 +1445,7 @@ def get_megatron_optimizer(
 
     # Setup process groups using helper method
     process_groups_dict = ProcessGroupCollection.setup_process_groups_for_optimizer(
-        pg_collection, model_chunks, use_gloo_process_groups
+        pg_collection, model_chunks
     )
 
     dp_cp_group = process_groups_dict['dp_cp_group']
@@ -1535,12 +1454,7 @@ def get_megatron_optimizer(
     mp_group = process_groups_dict['mp_group']
     expt_tp_pp_group = process_groups_dict['expt_tp_pp_group']
     expt_tp_pp_with_egtp_remat_group = process_groups_dict['expt_tp_pp_with_egtp_remat_group']
-    intra_dp_cp_group_gloo = process_groups_dict['intra_dp_cp_group_gloo']
-    intra_expt_dp_group_gloo = process_groups_dict['intra_expt_dp_group_gloo']
     intra_dist_opt_group = process_groups_dict['intra_dist_opt_group']
-
-    # ``mp_group`` spans TP×GTP_remat×PP (GTP_remat-merged).
-    model_parallel_rank = get_pg_rank(mp_group)
 
     if get_pg_size(dp_cp_group) > get_pg_size(intra_dp_cp_group):
         inter_dist_opt_group = process_groups_dict['inter_dist_opt_group']
@@ -1601,8 +1515,6 @@ def get_megatron_optimizer(
                 per_model_buffers=buffers,
                 model_parallel_group=mp_group,
                 data_parallel_group=dp_cp_group,
-                data_parallel_group_gloo=intra_dp_cp_group_gloo,
-                data_parallel_group_idx=model_parallel_rank,
                 intra_dist_opt_group=effective_intra_dist_opt_group,
                 distributed_optimizer_instance_id=distributed_optimizer_instance_id,
                 pg_collection=pg_collection,
@@ -1631,11 +1543,8 @@ def get_megatron_optimizer(
         if len(optimizers) == 1:
             return optimizers[0]
 
-        return (FullyShardedChainedOptimizer if is_mfsdp_v2 else ChainedOptimizer)(optimizers)
+        return ChainedOptimizer(optimizers)
 
-    if dump_param_to_param_group_map is not None:
-        param_to_param_group = {}
-        param_group_id = 0
     for dense_model_chunks, overlap_param_gather_with_optimizer_step in zip(
         all_dense_model_chunks, overlap_param_gather_with_optimizer_step_flags
     ):
@@ -1653,14 +1562,6 @@ def get_megatron_optimizer(
             model_chunk.overlap_param_gather_with_optimizer_step = (
                 overlap_param_gather_with_optimizer_step
             )
-        if dump_param_to_param_group_map is not None:
-            for param_group in param_groups:
-                for param in param_group["params"]:
-                    param_name = get_global_unique_param_name(model_chunks, param)
-                    param_to_param_group[param_name] = param_group_id
-                param_group_id += 1
-
-        # Pass Gloo process groups into optimizer only if needed.
         optimizers.append(
             _get_megatron_optimizer_based_on_param_groups(
                 config=config,
@@ -1669,8 +1570,6 @@ def get_megatron_optimizer(
                 per_model_buffers=buffers,
                 model_parallel_group=mp_group,
                 data_parallel_group=intra_dp_cp_group,
-                data_parallel_group_gloo=intra_dp_cp_group_gloo,
-                data_parallel_group_idx=model_parallel_rank,
                 intra_dist_opt_group=intra_dist_opt_group,
                 distributed_optimizer_instance_id=distributed_optimizer_instance_id,
                 pg_collection=pg_collection,
@@ -1689,29 +1588,7 @@ def get_megatron_optimizer(
         process_group=param_group_process_group,
         param_norm_check=param_norm_check,
     )
-    if dump_param_to_param_group_map is not None:
-        for param_group in moe_param_groups:
-            for param in param_group["params"]:
-                param_name = get_global_unique_param_name(model_chunks, param)
-                param_to_param_group[param_name] = param_group_id
-            param_group_id += 1
     if len(moe_param_groups) > 0:
-        # Expert analog of dense ``model_parallel_rank``; use the EGTP_remat-merged group so each
-        # EGTP_remat peer gets a distinct distopt ShardedObject key (else DCP "duplicate" error).
-        expt_model_parallel_rank = get_pg_rank(expt_tp_pp_with_egtp_remat_group)
-        # setup_process_groups_for_optimizer leaves a missing expert Gloo group to this point,
-        # where the model is known to have expert parameters. The param groups are aligned
-        # across ranks, so every rank takes this branch and raises together.
-        if (
-            use_gloo_process_groups
-            and intra_expt_dp_group_gloo is None
-            and not ProcessGroupCollection.is_gtp_remat_active(process_groups_dict)
-        ):
-            raise ValueError(
-                "use_gloo_process_groups=True requires pg_collection.intra_expt_dp_gloo for the "
-                "expert parameters. Build the job with Gloo process groups or pass "
-                "use_gloo_process_groups=False."
-            )
         optimizers.append(
             _get_megatron_optimizer_based_on_param_groups(
                 config=config,
@@ -1720,18 +1597,11 @@ def get_megatron_optimizer(
                 per_model_buffers=moe_buffers,
                 model_parallel_group=expt_tp_pp_with_egtp_remat_group,
                 data_parallel_group=intra_expt_dp_group,
-                data_parallel_group_gloo=intra_expt_dp_group_gloo,
-                data_parallel_group_idx=expt_model_parallel_rank,
                 intra_dist_opt_group=intra_dist_opt_group,
                 distributed_optimizer_instance_id=distributed_optimizer_instance_id,
                 pg_collection=pg_collection,
                 param_norm_check=param_norm_check,
             )
-        )
-
-    if dump_param_to_param_group_map is not None:
-        torch.distributed.checkpoint.save(
-            state_dict=param_to_param_group, checkpoint_id=dump_param_to_param_group_map
         )
 
     # Once all optimizers are built, check that each constrained parameter has exactly one owner

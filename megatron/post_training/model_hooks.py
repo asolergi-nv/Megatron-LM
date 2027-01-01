@@ -7,8 +7,7 @@ runs after the stock GPT/Hybrid builder has built the model stages and before th
 wrapped (Float16Module / DDP). The builders themselves only compose ``pre_wrap_hooks``; the
 entry points (``setup_model_and_optimizer``, ``build_inference_models``) build that list as:
 
-1. ``modelopt_setup_hooks``: ``restore_modelopt_state_hook`` (before anything converts the
-   model), ``qad_freeze_hook``, ``lsq_hook``, ``te_load_state_dict_hook``
+1. ModelOpt hooks for freezing, learning-rate scaling, and Transformer Engine loading
 2. The config's own ``pre_wrap_hooks`` (including training freezes)
 3. ``distillation_hooks``: ``kd_convert_hook`` (training only)
 """
@@ -26,10 +25,8 @@ from megatron.core.post_training.modelopt.gpt.state_dict_hooks import (
 )
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.module import MegatronModule
-from megatron.post_training.checkpointing import load_modelopt_state
 from megatron.post_training.optimizer import install_lsq_optimizer_overrides
 from megatron.training import print_rank_0
-from megatron.training.checkpointing import resolve_checkpoint_load_dir
 
 PreWrapHook = Callable[[list[MegatronModule]], list[MegatronModule]]
 
@@ -50,26 +47,6 @@ def on_model_init_device(hook: PreWrapHook, init_model_with_meta_device: bool) -
             return hook(models)
 
     return wrapped
-
-
-def restore_modelopt_state_hook(load_dir: str, checkpoint=None) -> PreWrapHook:
-    """Restore ``modelopt_state`` from ``load_dir`` into each model stage.
-
-    [IMPORTANT] This must happen before the model is returned to the caller.
-
-    ModelOpt can create additional trainable parameters (e.g. for online speculative
-    decoding training or PEFT). Hence resuming modelopt_state during checkpoint loading is already
-    too late since Megatron creates the optimizer right after building the model, before loading
-    the checkpoint. To ensure all trainable parameters are registered, we resume the
-    modelopt_state (which transforms the model to have additional parameters) right after build.
-    """
-
-    def hook(models: list[MegatronModule]) -> list[MegatronModule]:
-        for model in models:
-            load_modelopt_state(model=model, load_dir=load_dir, checkpoint=checkpoint)
-        return models
-
-    return hook
 
 
 def freeze_for_qad(model, target):
@@ -281,17 +258,13 @@ def modelopt_setup_hooks(model_config, checkpoint=None) -> list[PreWrapHook]:
 
     Args:
         model_config: The model's ``ModelConfig``.
-        checkpoint: The run's ``CheckpointConfig``; its load directory supplies ``modelopt_state``.
+        checkpoint: Optional training checkpoint policy.
     """
     options = model_config.transformations
     if options is None:
         return []
     init_meta = model_config.transformer.init_model_with_meta_device
     hooks = []
-    if checkpoint is not None:
-        load_dir, _ = resolve_checkpoint_load_dir(checkpoint)
-        if load_dir is not None:
-            hooks.append(restore_modelopt_state_hook(load_dir, checkpoint))
     if options.qad_train_target is not None:
         hooks.append(qad_freeze_hook(options.qad_train_target))
     hooks.append(lsq_hook(options.lsq_scale_lr))

@@ -200,7 +200,7 @@ def _exported_config(
     _write_run_config(model_config, checkpoint)
     # The loader expects a torch_dist checkpoint; this test only exercises its config path.
     with patch.object(
-        checkpoint_module.dist_checkpointing, "check_is_distributed_checkpoint", return_value=True
+        checkpoint_module, "find_checkpoint", side_effect=lambda path, step=None: path
     ):
         bridge = AutoBridge.from_auto_config(str(checkpoint), str(hf_path))
     # A config-only bridge holds the synthesized HF config itself, named after the reference path.
@@ -403,9 +403,7 @@ class TestExaone45ModelConfig:
         _write_run_config(model_config, tmp_path)
         # The loader expects a torch_dist checkpoint; this test only exercises its config path.
         with patch.object(
-            checkpoint_module.dist_checkpointing,
-            "check_is_distributed_checkpoint",
-            return_value=True,
+            checkpoint_module, "find_checkpoint", side_effect=lambda path, step=None: path,
         ):
             restored, _ = checkpoint_module.load_model_config(tmp_path)
 

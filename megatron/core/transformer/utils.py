@@ -5,25 +5,15 @@
 import gc
 import logging
 import os
-from operator import itemgetter
-from typing import TYPE_CHECKING, Any, Dict, Iterable, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Optional, Tuple
 
 import torch
 from packaging.version import Version as PkgVersion
 
-from megatron.core import parallel_state, tensor_parallel  # pylint: disable=unused-import
-from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedStateDict, StateDict
+from megatron.core import parallel_state  # pylint: disable=unused-import
 from megatron.core.jit import jit_fuser
 from megatron.core.transformer.enums import AttnBackend, AttnMaskType
-from megatron.core.utils import (
-    get_fa_version,
-    get_pg_rank,
-    get_te_version,
-    get_tensor_model_parallel_group_if_none,
-    is_fa_min_version,
-    make_sharded_tensor_for_checkpoint,
-    make_tp_sharded_tensor_for_checkpoint,
-)
+from megatron.core.utils import get_fa_version, get_te_version, is_fa_min_version
 
 if TYPE_CHECKING:
     from megatron.core.transformer import TransformerConfig
@@ -206,147 +196,6 @@ def cat_with_oom_fallback(sub_state_dict):
         return merged_sub_state_dict
 
 
-def make_sharded_tensors_for_checkpoint(
-    state_dict: StateDict,
-    prefix: str,
-    tensor_parallel_layers_axis_map: Optional[Dict[str, int]] = None,
-    sharded_offsets: Iterable[Tuple[int, int, int]] = (),
-    extra_state_suffix: str = '_extra_state',
-    tp_group: Optional[torch.distributed.ProcessGroup] = None,
-    dp_cp_group: Optional[torch.distributed.ProcessGroup] = None,
-):
-    """Wraps tensors from transformer layers with ShardedTensor or ShardedObject.
-
-    For a given `state_dict`, wraps:
-    - all _extra_states with ShardedObject
-    - all tensors specified in tensor_parallel_layers_axis_map with TP and DP sharded ShardedTensor
-    - other values with DP sharded ShardedTensor
-
-    Args:
-        state_dict (StateDict): state_dict to convert
-        prefix (str): prefix appended to keys in final state dict
-        tensor_parallel_layers_axis_map (Dict[str, int], optional): dict mapping layer
-            names to the axis for TP sharding
-        sharded_offsets (Iterable[Tuple[int, int, int]], optional): sharding already
-            applied (e.g. PP related), passed along to ShardedTensor
-        extra_state_suffix (str, default = '_extra_state'): layers with this
-            suffix will be wrapped with ShardedObject instead of ShardedTensor.
-        tp_group (Optional[torch.distributed.ProcessGroup], optional): tensor parallel group.
-            If None, defaults to parallel_state.get_tensor_model_parallel_group()
-        dp_cp_group (Optional[torch.distributed.ProcessGroup], optional): data parallel group
-            with context parallel. If None, defaults to
-            parallel_state.get_data_parallel_group(with_context_parallel=True)
-
-    """
-
-    if tensor_parallel_layers_axis_map is None:
-        tensor_parallel_layers_axis_map = {}
-
-    if tp_group is None and dp_cp_group is None:
-        tp_group = get_tensor_model_parallel_group_if_none(tp_group)
-        dp_cp_group = parallel_state.get_data_parallel_group(with_context_parallel=True)
-
-    # GTP-sharded weights need the GTP axis layered onto the TP/DP offsets. The GTP helper
-    # is a no-op for non-GTP state_dicts, but importing it eagerly would be circular, so
-    # gate on HAVE_GTP and the presence of a GTP param before delegating.
-    from megatron.core.tensor_parallel.gtp_api import HAVE_GTP
-
-    if HAVE_GTP:
-        from megatron.core.tensor_parallel.gtp_api import (
-            is_gtp_param,
-            make_sharded_tensors_for_checkpoint_with_gtp_remat,
-        )
-
-        if any(is_gtp_param(t) for t in state_dict.values()):
-            return make_sharded_tensors_for_checkpoint_with_gtp_remat(
-                state_dict,
-                prefix,
-                tensor_parallel_layers_axis_map,
-                sharded_offsets,
-                extra_state_suffix=extra_state_suffix,
-                tp_group=tp_group,
-                dp_cp_group=dp_cp_group,
-            )
-
-    sharded_state_dict = {}
-    for layer_name in state_dict.keys():
-        tensor = state_dict[layer_name]
-        layer_key = f'{prefix}{layer_name}'
-
-        if layer_name.endswith(extra_state_suffix):
-            # Compute replica_id when groups are provided
-            replica_id = (0, get_pg_rank(tp_group), get_pg_rank(dp_cp_group))
-
-            sharded_state_dict[layer_key] = make_sharded_object_for_checkpoint(
-                tensor, layer_key, sharded_offsets, replica_id=replica_id
-            )
-
-        elif layer_name in tensor_parallel_layers_axis_map:
-            tp_axis = tensor_parallel_layers_axis_map[layer_name]
-            sharded_state_dict[layer_key] = make_tp_sharded_tensor_for_checkpoint(
-                tensor,
-                layer_key,
-                tp_axis,
-                prepend_offsets=sharded_offsets,
-                tp_group=tp_group,
-                dp_cp_group=dp_cp_group,
-            )
-
-        else:
-            sharded_state_dict[layer_key] = make_sharded_tensor_for_checkpoint(
-                tensor,
-                layer_key,
-                prepend_offsets=sharded_offsets,
-                tp_group=tp_group,
-                dp_cp_group=dp_cp_group,
-            )
-
-    return sharded_state_dict
-
-
-def make_sharded_object_for_checkpoint(
-    obj: Any,
-    key: str,
-    sharded_offsets: Iterable[Tuple[int, int, int]] = (),
-    replica_id: Union[None, int, Tuple[int, ...]] = None,
-    **kwargs,
-):
-    """Helper for instantiating a non-sharded ShardedObject (replicated across TP and DP group).
-
-    Args:
-        obj (object): any object to be sharded
-        key (str): unique identifier of the object
-        sharded_offsets (Iterable[Tuple[int, int, int]]): offsets normally
-            prepended to ShardedTensors, will be used as global offsets for
-            ShardedObject
-        replica_id (Union[None, int, Tuple[int, ...]]): replica id
-    """
-    if replica_id is None:
-        replica_id = (
-            0,
-            parallel_state.get_tensor_model_parallel_rank(),
-            parallel_state.get_data_parallel_rank(with_context_parallel=True),
-        )
-
-    return ShardedObject(key, obj, *_get_extra_state_offsets(sharded_offsets), replica_id, **kwargs)
-
-
-def _get_extra_state_offsets(
-    sharded_offsets: Iterable[Tuple[int, int, int]],
-) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
-    """Turns ShardedTensor offsets into offsets suitable for ShardedObject."""
-    if sharded_offsets:
-        sharded_offsets = sorted(sharded_offsets, key=itemgetter(0))  # sort by axis
-        axis, extra_state_offset, extra_state_shape = zip(*sharded_offsets)
-        assert list(axis) == list(
-            range(len(axis))
-        ), f'Expected contiguous axis for offsets: {sharded_offsets}'
-    else:
-        extra_state_shape = (1,)
-        extra_state_offset = (0,)
-    return extra_state_shape, extra_state_offset
-
-
 def ensure_metadata_has_dp_cp_group(metadata: Optional[dict]) -> dict:
     """Ensure `metadata` is a dict containing `dp_cp_group` entry.
 
@@ -360,54 +209,6 @@ def ensure_metadata_has_dp_cp_group(metadata: Optional[dict]) -> dict:
     if 'dp_cp_group' not in metadata:
         metadata['dp_cp_group'] = parallel_state.get_data_parallel_group(with_context_parallel=True)
     return metadata
-
-
-def sharded_state_dict_default(
-    module: torch.nn.Module,
-    prefix: str = '',
-    sharded_offsets: Tuple[Tuple[int, int, int]] = (),
-    metadata: Optional[dict] = None,
-    tp_group: Optional[torch.distributed.ProcessGroup] = None,
-) -> ShardedStateDict:
-    """Provides implementation for sharded_state_dict method for non-MegatronModules.
-
-    Tries to call `module.sharded_state_dict` when possible,
-    otherwise uses regular state dict and assumes tensors are replicated across TP and DP.
-
-    `keep_vars=True` is passed to module.state_dict so that optimizer states
-    can be sharded later on.
-
-    Args:
-        module (torch.nn.Module): module which sharded state dict we want to obtain
-        prefix (str): prefix for the state dict keys
-        sharded_offsets (Tuple[Tuple[int, int, int]], optional): sharding already
-            applied (e.g. PP related) by sup-modules. Passed along to ShardedTensor
-        metadata (dict, optional): metadata passed to module sharded_state_dict method
-        tp_group (Optional[torch.distributed.ProcessGroup], optional): tensor parallel group.
-            If None, defaults to parallel_state.get_tensor_model_parallel_group()
-
-    Returns:
-        dict: dictionary of state dict keys mapped to ShardedTensors
-    """
-
-    # Guard for cases metadata is not provided
-    metadata = ensure_metadata_has_dp_cp_group(metadata)
-
-    if hasattr(module, 'sharded_state_dict'):
-        module_sharded_sd = module.sharded_state_dict(
-            prefix=prefix, sharded_offsets=sharded_offsets, metadata=metadata
-        )
-    else:
-        module_sd = module.state_dict(prefix='', keep_vars=True)
-        module_sharded_sd = make_sharded_tensors_for_checkpoint(
-            module_sd,
-            prefix,
-            {},
-            sharded_offsets,
-            tp_group=tp_group,
-            dp_cp_group=metadata['dp_cp_group'],
-        )
-    return module_sharded_sd
 
 
 # Initialize cache for sequence parallel modules
@@ -687,6 +488,6 @@ def is_layer_window_attention(
 
 
 # Moved to megatron.core.activation_policy.recompute.checkpointing.
-from megatron.core.activation_policy.recompute.checkpointing import (  # pylint: disable=unused-import
-    precision_aware_checkpoint,
+from megatron.core.activation_policy.recompute.checkpointing import (
+    precision_aware_checkpoint as precision_aware_checkpoint,
 )

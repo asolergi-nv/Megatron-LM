@@ -10,9 +10,6 @@ import torch
 
 from megatron.core import rerun_state_machine
 from megatron.training import get_args
-from megatron.training.async_utils import (
-    reset_persistent_async_worker,
-)
 
 from . import arguments
 
@@ -109,17 +106,9 @@ def inprocess_restart(train, args):
         inprocess.nested_restarter.NestedRestarterHandlingCompleted(),
     )
 
-    class AbortCheckpoint(inprocess.abort.Abort):
-        def __call__(
-            self, state: inprocess.state.FrozenState
-        ) -> inprocess.state.FrozenState:
-            reset_persistent_async_worker()
-            return state
-
     abort = inprocess.Compose(
         inprocess.abort.AbortTransformerEngine(),
         inprocess.abort.AbortTorchDistributed(),
-        AbortCheckpoint(),
         inprocess.nested_restarter.NestedRestarterHandlingStarting(),
     )
     completion = inprocess.nested_restarter.NestedRestarterFinalized()

@@ -69,13 +69,6 @@ def add_modelopt_args(parser):
         'CLI only: YAML run configs give the teacher as DistillationConfig.teacher_model.',
     )
     group.add_argument(
-        '--export-kd-teacher-ckpt-format',
-        type=str,
-        default=None,
-        choices=['torch', 'torch_dist', 'torch_dcp'],
-        help="Checkpoint format of teacher model, if different from student's.",
-    )
-    group.add_argument(
         '--export-kd-cfg',
         type=str,
         default=None,

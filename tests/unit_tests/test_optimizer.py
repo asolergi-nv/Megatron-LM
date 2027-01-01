@@ -14,12 +14,7 @@ from torch.optim import SGD, Adam
 # FP8 recipe will be used to test precision-aware-optimizer.
 from transformer_engine.pytorch.fp8 import fp8_autocast
 
-from megatron.core.dist_checkpointing.mapping import ShardedTensor
 from megatron.core.distributed import DistributedDataParallel, DistributedDataParallelConfig
-from megatron.core.models.gpt.gpt_layer_specs import (
-    get_gpt_layer_with_transformer_engine_spec,
-    get_gpt_layer_with_transformer_engine_submodules,
-)
 from megatron.core.optimizer import (
     HAVE_EMERGING_OPTIMIZERS,
     ChainedOptimizer,
@@ -42,15 +37,7 @@ from megatron.core.optimizer.optimizer import (
 )
 from megatron.core.optimizer_param_scheduler import ParamGroupOverride
 from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
 from megatron.core.transformer import TransformerConfig
-from megatron.core.transformer.enums import AttnMaskType
-from megatron.core.transformer.multi_latent_attention import (
-    FusedMLASelfAttention,
-    MLASelfAttentionSubmodules,
-)
-from megatron.core.transformer.spec_utils import build_module
-from megatron.core.transformer.transformer_config import MLATransformerConfig
 from megatron.core.utils import is_te_min_version, is_torch_min_version
 from tests.unit_tests.test_utilities import Utils
 from tests.unit_tests.test_utils import _init_distributed
@@ -1209,184 +1196,6 @@ def test_precision_aware_optimizer(
     test_optim.load_state_dict(state_dict)
 
 
-@pytest.mark.parametrize("use_precision_aware", [True, False])
-def test_distrib_optimizer_save_load_with_non_tensor_state(use_precision_aware):
-    """Test that save/load of distributed optimizer handles non-tensor state entries.
-
-    Optimizers may store non-tensor entries (e.g. `found_inf: bool`) in the per-parameter
-    state dict. The distrib_optimizer's _get_main_param_and_optimizer_states and
-    _set_main_param_and_optimizer_states must skip these to avoid crashes when calling
-    tensor operations (.copy_(), get_unscaled_state, set_scaled_state) on non-tensors.
-
-    Tests both the precision-aware path (TE FusedAdam with scaled states) and the
-    non-precision-aware path (standard optimizer with .copy_()).
-    """
-    if use_precision_aware:
-        try:
-            from transformer_engine.pytorch.optimizers import FusedAdam
-        except ImportError:
-            pytest.skip("TE FusedAdam not available")
-
-        import inspect
-
-        adam_args = inspect.signature(FusedAdam).parameters
-        arg_names = [
-            "master_weight_dtype",
-            "exp_avg_dtype",
-            "exp_avg_sq_dtype",
-            "use_decoupled_grad",
-        ]
-        for name in arg_names:
-            if name not in adam_args:
-                pytest.skip("TE FusedAdam does not support precision-aware args")
-
-    world = int(os.getenv('WORLD_SIZE', '1'))
-    rank = int(os.getenv('RANK', '0'))
-
-    _init_distributed(world, rank)
-    Utils.initialize_model_parallel()
-
-    model = torch.nn.Linear(100, 100, bias=False, dtype=torch.bfloat16, device='cuda')
-    model.requires_grad_(True)
-    model.weight.data.fill_(1.0)
-    ddp_config = DistributedDataParallelConfig(use_distributed_optimizer=True)
-    model = DistributedDataParallel(
-        TransformerConfig(num_attention_heads=1, num_layers=1), ddp_config, model
-    )
-
-    optimizer_config = OptimizerConfig(
-        optimizer='adam',
-        lr=0.01,
-        bf16=True,
-        use_distributed_optimizer=True,
-        use_precision_aware_optimizer=use_precision_aware,
-        main_params_dtype=torch.float32,
-        main_grads_dtype=torch.float32,
-        exp_avg_dtype=torch.float32,
-        exp_avg_sq_dtype=torch.float32,
-    )
-    optim = get_megatron_optimizer(optimizer_config, [model])
-
-    # Run a training step to populate optimizer state
-    input_data = torch.randn(8, 100, dtype=torch.bfloat16, device='cuda')
-    output = model(input_data)
-    loss = output.sum()
-    loss.backward()
-    optim.step()
-
-    # Access the underlying distrib_optimizer
-    distrib_optim = optim.chained_optimizers[0]
-    if use_precision_aware:
-        assert distrib_optim.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
-
-    # Inject non-tensor entries into optimizer state (simulates found_inf, etc.)
-    inner_optimizer = distrib_optim.optimizer
-    for param in inner_optimizer.state:
-        inner_optimizer.state[param]['found_inf'] = False
-        inner_optimizer.state[param]['non_tensor_int'] = 42
-
-    # Test 1: _get_main_param_and_optimizer_states should skip non-tensor entries
-    for gbuf_range_maps in distrib_optim.gbuf_ranges:
-        for gbuf_range_map_for_all_buckets in gbuf_range_maps.values():
-            for gbuf_range_map in gbuf_range_map_for_all_buckets:
-                for model_param in gbuf_range_map["param_map"]:
-                    tensors = distrib_optim._get_main_param_and_optimizer_states(model_param)
-                    for k, v in tensors.items():
-                        assert isinstance(
-                            v, torch.Tensor
-                        ), f"Non-tensor value for key '{k}': {type(v)}"
-
-    # Test 2: Full save/load roundtrip via dp_reshardable path
-    saved_state = distrib_optim.get_parameter_state_dp_reshardable()
-
-    # Verify saved state doesn't contain non-tensor entries (except metadata keys)
-    metadata_keys = {"per_bucket_numel", "per_bucket_numel_unpadded"}
-    for key, value in saved_state.items():
-        if key in metadata_keys:
-            continue
-        for dtype, buckets_state in value.items():
-            for bucket_state in buckets_state:
-                for param_dict in bucket_state:
-                    for k, v in param_dict.items():
-                        if k in ('gbuf_local_start', 'gbuf_local_end', 'padding'):
-                            continue
-                        assert isinstance(
-                            v, torch.Tensor
-                        ), f"Non-tensor in saved state key '{k}': {type(v)}"
-
-    # Test 3: load_parameter_state_from_dp_reshardable should not crash
-    # Add 'padding' key required by the load path (normally added by fully_reshardable save)
-    for key, value in saved_state.items():
-        if key in metadata_keys:
-            continue
-        for dtype, buckets_state in value.items():
-            for bucket_state in buckets_state:
-                for param_dict in bucket_state:
-                    param_dict['padding'] = False
-    distrib_optim.load_parameter_state_from_dp_reshardable(saved_state)
-
-    # Test 4: Inject non-tensor entries directly into the saved state and verify load handles them
-    for key, value in saved_state.items():
-        if key in metadata_keys:
-            continue
-        for dtype, buckets_state in value.items():
-            for bucket_state in buckets_state:
-                for param_dict in bucket_state:
-                    param_dict['found_inf'] = False
-                    param_dict['step_count'] = 42
-
-    # This should not crash - non-tensor entries should be skipped
-    distrib_optim.load_parameter_state_from_dp_reshardable(saved_state)
-
-
-@pytest.mark.parametrize("use_distributed_optimizer", [False, True])
-@pytest.mark.parametrize("precision", ['bf16', 'fp32'])
-def test_optim_sharded_state_dict(use_distributed_optimizer: bool, precision: str):
-    world = int(os.getenv('WORLD_SIZE', '1'))
-    rank = int(os.getenv('RANK', '0'))
-
-    # Setup: distributed, model, mock_args.
-    _init_distributed(world, rank)
-    Utils.initialize_model_parallel()
-    model = torch.nn.Linear(100, 100, bias=False, dtype=torch.bfloat16, device='cuda')
-    model.requires_grad_(True)
-    model.weight.data.fill_(1.0)
-    ddp_config = DistributedDataParallelConfig(use_distributed_optimizer=use_distributed_optimizer)
-    model = DistributedDataParallel(
-        TransformerConfig(num_attention_heads=1, num_layers=1), ddp_config, model
-    )
-    for param in model.parameters():
-        assert param.requires_grad
-
-    if precision == 'bf16':
-        optimizer_config = OptimizerConfig(
-            optimizer='adam', bf16=True, use_distributed_optimizer=use_distributed_optimizer
-        )
-    elif precision == 'fp32':
-        optimizer_config = OptimizerConfig(
-            optimizer='adam',
-            bf16=False,
-            fp16=False,
-            use_distributed_optimizer=use_distributed_optimizer,
-        )
-    optim = get_megatron_optimizer(optimizer_config, [model])
-
-    model_sharded_state_dict = model.sharded_state_dict()
-    metadata = {'distrib_optim_sharding_type': 'fully_reshardable'}
-    if precision == 'bf16' or use_distributed_optimizer:
-        sharded_state_dict = optim.sharded_state_dict(
-            model_sharded_state_dict, metadata=metadata, is_loading=True
-        )
-    else:
-        sharded_state_dict = optim.sharded_state_dict(model_sharded_state_dict)
-
-    if 'optimizer' in sharded_state_dict and 'state' in sharded_state_dict['optimizer']:
-        assert (
-            'common_step' not in sharded_state_dict['optimizer']['state']
-            or sharded_state_dict['optimizer']['state']['common_step'] is not None
-        ), "Found 'optimizer.state.common_step=None' in sharded state dict."
-
-
 def test_optimizer_reload_model_params():
     world = int(os.getenv('WORLD_SIZE', '1'))
     rank = int(os.getenv('RANK', '0'))
@@ -1443,133 +1252,6 @@ def test_optimizer_reload_model_params():
             torch.testing.assert_close(
                 main_param, torch.empty_like(main_param).fill_(3.0), atol=0, rtol=0
             )
-
-
-def test_distributed_optimizer_synthesizes_fused_qkv_down_weight_for_state_dict_matching():
-    if not is_te_min_version("1.10.0"):
-        pytest.skip("Requires TE >= 1.10.0")
-
-    Utils.initialize_model_parallel(1, 1)
-    model_parallel_cuda_manual_seed(123)
-    try:
-        transformer_config = MLATransformerConfig(
-            num_layers=2,
-            hidden_size=12,
-            num_attention_heads=4,
-            use_cpu_initialization=True,
-            q_lora_rank=32,
-            kv_lora_rank=32,
-            qk_head_dim=128,
-            v_head_dim=128,
-            qk_pos_emb_head_dim=64,
-            rope_type="rope",
-            rotary_base=10000,
-            original_max_position_embeddings=32,
-        )
-        submodules = get_gpt_layer_with_transformer_engine_submodules(
-            multi_latent_attention=True, mla_down_proj_fusion=True
-        ).self_attention.submodules
-        assert isinstance(submodules, MLASelfAttentionSubmodules)
-        fused_mla = FusedMLASelfAttention(
-            transformer_config,
-            submodules,
-            layer_number=1,
-            attn_mask_type=AttnMaskType.causal,
-            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
-        )
-
-        model = nn.Module()
-        model.decoder = nn.Module()
-        model.decoder.layers = nn.ModuleList([nn.Module()])
-        model.decoder.layers[0].self_attention = fused_mla
-
-        prefix = "module.decoder.layers.0.self_attention."
-        sharded_state_dict = fused_mla.sharded_state_dict(prefix=prefix)
-        q_key = next(k for k in sharded_state_dict if k.endswith("linear_q_down_proj.weight"))
-        kv_key = next(k for k in sharded_state_dict if k.endswith("linear_kv_down_proj.weight"))
-        fused_key = f"{prefix}{next(k for k in fused_mla.state_dict() if k.endswith('linear_qkv_down_proj.weight'))}"
-        q_weight = sharded_state_dict[q_key].data
-        kv_weight = sharded_state_dict[kv_key].data
-        state_dict = {q_key: q_weight, kv_key: kv_weight}
-
-        DistributedOptimizer._synthesize_state_dict_params_for_model(state_dict, model)
-
-        assert fused_key in state_dict
-        assert q_key not in state_dict
-        assert kv_key not in state_dict
-        torch.testing.assert_close(state_dict[fused_key], torch.cat([q_weight, kv_weight], dim=0))
-    finally:
-        Utils.destroy_model_parallel()
-
-
-def test_distributed_optimizer_reload_main_params_from_fused_mla_canonical_state_dict():
-    """Fused-LN MLA keeps the input LayerNorm params on linear_qkv_down_proj at runtime while the
-    checkpoint keeps them fused on linear_qkv_down_proj.layer_norm_*; reloading main
-    params through a DDP-wrapped model must still match every parameter."""
-    if not is_te_min_version("1.10.0"):
-        pytest.skip("Requires TE >= 1.10.0")
-
-    Utils.initialize_model_parallel(1, 1)
-    model_parallel_cuda_manual_seed(123)
-    try:
-        transformer_config = MLATransformerConfig(
-            num_layers=1,
-            hidden_size=12,
-            num_attention_heads=4,
-            use_cpu_initialization=True,
-            bf16=True,
-            q_lora_rank=32,
-            kv_lora_rank=32,
-            qk_head_dim=128,
-            v_head_dim=128,
-            qk_pos_emb_head_dim=64,
-            rope_type="rope",
-            rotary_base=10000,
-            original_max_position_embeddings=32,
-            mla_down_proj_fusion=True,
-        )
-        layer_spec = get_gpt_layer_with_transformer_engine_spec(
-            multi_latent_attention=True, mla_down_proj_fusion=True
-        )
-        layer = build_module(layer_spec, config=transformer_config, layer_number=1)
-        if not layer.submodules_config.sharded_state_dict_keys_map:
-            pytest.skip("Backend does not fuse the input LayerNorm into the MLA down-projection")
-        runtime_names = [name for name, _ in layer.named_parameters()]
-        assert any("linear_qkv_down_proj.layer_norm_" in name for name in runtime_names)
-
-        model = nn.Module()
-        model.decoder = nn.Module()
-        model.decoder.layers = nn.ModuleList([layer])
-        model = model.bfloat16().cuda()
-        ddp_config = DistributedDataParallelConfig(use_distributed_optimizer=True)
-        model = DistributedDataParallel(transformer_config, ddp_config, model)
-        optimizer_config = OptimizerConfig(
-            optimizer='adam', bf16=True, use_distributed_optimizer=True
-        )
-        optim = get_megatron_optimizer(optimizer_config, [model])
-
-        # Checkpoint-style state dict: canonical keys from sharded_state_dict, all values 3.
-        sharded_state_dict = layer.sharded_state_dict(prefix="decoder.layers.0.")
-        state_dict = {
-            key: torch.full_like(sh_ten.data, 3.0)
-            for key, sh_ten in sharded_state_dict.items()
-            if isinstance(sh_ten, ShardedTensor)
-        }
-        assert any(
-            key.startswith("decoder.layers.0.self_attention.linear_qkv_down_proj.layer_norm_")
-            for key in state_dict
-        )
-
-        optim.reload_model_params(state_dict)
-
-        for group in optim.param_groups:
-            for main_param in group['params']:
-                assert main_param.dtype == torch.float32
-                torch.testing.assert_close(
-                    main_param, torch.full_like(main_param, 3.0), atol=0, rtol=0
-                )
-    finally:
-        Utils.destroy_model_parallel()
 
 
 @pytest.mark.skipif(
@@ -1674,7 +1356,6 @@ def test_get_megatron_optimizer_with_custom_process_groups(world_size, tp_size, 
     optimizer = get_megatron_optimizer(
         config=optimizer_config,
         model_chunks=model_chunks,
-        use_gloo_process_groups=False,  # Required when using custom process groups
         pg_collection=pg_collection,
     )
 
@@ -1789,119 +1470,13 @@ def test_get_megatron_optimizer_custom_process_groups_validation():
             config=optimizer_config, model_chunks=model_chunks, pg_collection=pg_collection_complete
         )
 
-    # Test 6: Enabling Gloo requires the collection to supply its Gloo groups.
-    pg_collection_complete.mp = None  # Explicitly set to None as allowed
-    pg_collection_complete.tp_ep_pp = None  # Explicitly set to None as allowed
-
-    with pytest.raises(ValueError, match="use_gloo_process_groups=True requires"):
-        ProcessGroupCollection.setup_process_groups_for_optimizer(
-            pg_collection_complete, model_chunks, use_gloo_process_groups=True
-        )
+    # The optimizer no longer needs a second set of Gloo groups for checkpoint I/O.
+    pg_collection_complete.mp = None
+    pg_collection_complete.tp_ep_pp = None
     groups = ProcessGroupCollection.setup_process_groups_for_optimizer(
-        pg_collection_complete, model_chunks, use_gloo_process_groups=False
+        pg_collection_complete, model_chunks
     )
-    assert groups['intra_dp_cp_group_gloo'] is None
-    assert groups['intra_expt_dp_group_gloo'] is None
-
-    # This collection has no expert data-parallel group (expt_dp is None), so the dense Gloo
-    # group is enough, and it is passed straight through.
-    gloo_dp = torch.distributed.new_group(backend="gloo")
-    pg_collection_complete.intra_dp_cp_gloo = gloo_dp
-    groups = ProcessGroupCollection.setup_process_groups_for_optimizer(
-        pg_collection_complete, model_chunks, use_gloo_process_groups=True
-    )
-    assert groups['intra_dp_cp_group_gloo'] is gloo_dp
-    assert groups['intra_expt_dp_group_gloo'] is None
-
-
-@pytest.mark.parametrize('num_distributed_optimizer_instances', [1, 2])
-def test_optimizer_gloo_groups_must_mirror_sharding_groups(num_distributed_optimizer_instances):
-    """Each Gloo group must hold the ranks of the group the distributed optimizer shards over."""
-    if torch.distributed.get_world_size() < 2 * num_distributed_optimizer_instances:
-        pytest.skip("Needs an optimizer-instance data-parallel group larger than one rank")
-    Utils.initialize_model_parallel(
-        num_distributed_optimizer_instances=num_distributed_optimizer_instances
-    )
-    pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-    ddp_config = SimpleNamespace(
-        use_distributed_optimizer=True,
-        num_distributed_optimizer_instances=num_distributed_optimizer_instances,
-    )
-    model_chunks = [SimpleNamespace(ddp_config=ddp_config)]
-
-    # The groups built by parallel_state mirror each other (intra_dp_cp / intra_expt_dp with
-    # more than one optimizer instance, dp_cp / expt_dp otherwise).
-    groups = ProcessGroupCollection.setup_process_groups_for_optimizer(
-        pg_collection, model_chunks, use_gloo_process_groups=True
-    )
-    assert groups['intra_dp_cp_group_gloo'] is pg_collection.intra_dp_cp_gloo
-    assert groups['intra_expt_dp_group_gloo'] is pg_collection.intra_expt_dp_gloo
-
-    single_rank_gloo_group, _ = torch.distributed.new_subgroups(group_size=1, backend="gloo")
-    for gloo_group_name in ('intra_dp_cp_gloo', 'intra_expt_dp_gloo'):
-        mirrored_gloo_group = getattr(pg_collection, gloo_group_name)
-        setattr(pg_collection, gloo_group_name, single_rank_gloo_group)
-        with pytest.raises(ValueError, match=f"pg_collection.{gloo_group_name} has ranks"):
-            ProcessGroupCollection.setup_process_groups_for_optimizer(
-                pg_collection, model_chunks, use_gloo_process_groups=True
-            )
-        setattr(pg_collection, gloo_group_name, mirrored_gloo_group)
-
-
-def test_optimizer_gloo_group_must_mirror_a_replaced_dp_cp_group():
-    """Replacing dp_cp but keeping parallel_state's Gloo mirror raises instead of gathering
-    checkpoint state over other ranks."""
-    world_size = torch.distributed.get_world_size()
-    if world_size < 4:
-        pytest.skip("Needs two data-parallel groups of at least two ranks")
-    Utils.initialize_model_parallel(tensor_model_parallel_size=2)
-    pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-    model_chunks = [
-        SimpleNamespace(
-            ddp_config=SimpleNamespace(
-                use_distributed_optimizer=True, num_distributed_optimizer_instances=1
-            )
-        )
-    ]
-
-    # With TP=2, data-parallel peers are two ranks apart. A caller-built group of the same size
-    # over adjacent ranks has the size of dp_cp but different members.
-    data_parallel_size = world_size // 2
-    adjacent_ranks_group, _ = torch.distributed.new_subgroups_by_enumeration(
-        [
-            list(range(start, start + data_parallel_size))
-            for start in range(0, world_size, data_parallel_size)
-        ]
-    )
-    adjacent_ranks = torch.distributed.get_process_group_ranks(adjacent_ranks_group)
-    assert adjacent_ranks != torch.distributed.get_process_group_ranks(pg_collection.dp_cp)
-    pg_collection.dp_cp = adjacent_ranks_group
-
-    with pytest.raises(ValueError, match="pg_collection.intra_dp_cp_gloo has ranks"):
-        ProcessGroupCollection.setup_process_groups_for_optimizer(
-            pg_collection, model_chunks, use_gloo_process_groups=True
-        )
-
-
-def test_optimizer_gloo_group_cannot_mirror_a_missing_dp_cp_group():
-    """A None data-parallel group is rejected instead of being compared as WORLD."""
-    Utils.initialize_model_parallel()
-    pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-    model_chunks = [
-        SimpleNamespace(
-            ddp_config=SimpleNamespace(
-                use_distributed_optimizer=True, num_distributed_optimizer_instances=1
-            )
-        )
-    ]
-    # Here the Gloo mirror spans every rank, and torch resolves a None group to WORLD, so the
-    # rank comparison alone would accept it.
-    pg_collection.dp_cp = None
-
-    with pytest.raises(ValueError, match="pg_collection.intra_dp_cp_gloo mirrors, but it is None"):
-        ProcessGroupCollection.setup_process_groups_for_optimizer(
-            pg_collection, model_chunks, use_gloo_process_groups=True
-        )
+    assert not any(key.endswith("_gloo") for key in groups)
 
 
 class DenseAndExpertLinear(nn.Module):
@@ -1915,15 +1490,12 @@ class DenseAndExpertLinear(nn.Module):
         self.experts.weight.allreduce = False
 
 
-@pytest.mark.parametrize('use_gloo', [False, True])
-def test_get_megatron_optimizer_with_gloo_collection(use_gloo):
-    """The dense and expert distributed optimizers take their Gloo groups from the collection."""
+def test_distributed_adam_needs_no_gloo_mirrors():
+    """Optimizer setup uses the runtime groups for dense and expert parameters."""
     Utils.initialize_model_parallel()
     pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-    # Fresh Gloo groups over every rank, which are the dp_cp and expt_dp ranks here. They are
-    # distinct from the parallel_state Gloo groups, so only reading the collection passes.
-    pg_collection.intra_dp_cp_gloo = torch.distributed.new_group(backend="gloo")
-    pg_collection.intra_expt_dp_gloo = torch.distributed.new_group(backend="gloo")
+    pg_collection.intra_dp_cp_gloo = None
+    pg_collection.intra_expt_dp_gloo = None
     config = TransformerConfig(num_attention_heads=1, num_layers=1)
     model = DistributedDataParallel(
         config,
@@ -1934,78 +1506,14 @@ def test_get_megatron_optimizer_with_gloo_collection(use_gloo):
     optimizer_config = OptimizerConfig(optimizer='adam', lr=0.001, use_distributed_optimizer=True)
 
     optimizer = get_megatron_optimizer(
-        optimizer_config, [model], pg_collection=pg_collection, use_gloo_process_groups=use_gloo
+        optimizer_config, [model], pg_collection=pg_collection
     )
 
     dense_optimizer, expert_optimizer = optimizer.chained_optimizers
     assert isinstance(dense_optimizer, DistributedOptimizer)
     assert isinstance(expert_optimizer, DistributedOptimizer)
-    assert dense_optimizer.data_parallel_group_gloo is (
-        pg_collection.intra_dp_cp_gloo if use_gloo else None
-    )
-    assert expert_optimizer.data_parallel_group_gloo is (
-        pg_collection.intra_expt_dp_gloo if use_gloo else None
-    )
-
-
-def test_get_megatron_optimizer_requires_gloo_groups_when_enabled():
-    """Requesting Gloo in a job built without Gloo groups is an error, not a silent downgrade."""
-    Utils.initialize_model_parallel(create_gloo_process_groups=False)
-    pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-    assert pg_collection.intra_dp_cp_gloo is None
-    assert pg_collection.intra_expt_dp_gloo is None
-    model = DistributedDataParallel(
-        TransformerConfig(num_attention_heads=1, num_layers=1),
-        DistributedDataParallelConfig(use_distributed_optimizer=True),
-        nn.Linear(16, 16, bias=False, device='cuda'),
-        pg_collection=pg_collection,
-    )
-    optimizer_config = OptimizerConfig(optimizer='adam', lr=0.001, use_distributed_optimizer=True)
-
-    with pytest.raises(
-        ValueError, match="use_gloo_process_groups=True requires pg_collection.intra_dp_cp_gloo"
-    ):
-        get_megatron_optimizer(
-            optimizer_config, [model], pg_collection=pg_collection, use_gloo_process_groups=True
-        )
-
-
-@pytest.mark.parametrize('with_experts', [False, True])
-def test_expert_gloo_group_required_only_with_expert_parameters(with_experts):
-    """A collection may omit the expert Gloo group when no parameter would use it."""
-    Utils.initialize_model_parallel()
-    pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-    # expt_dp stays set, as in any collection built from a full grid; only its Gloo mirror is
-    # missing.
-    pg_collection.intra_expt_dp_gloo = None
-    config = TransformerConfig(num_attention_heads=1, num_layers=1)
-    module = (
-        DenseAndExpertLinear(config)
-        if with_experts
-        else nn.Linear(16, 16, bias=False, device='cuda')
-    )
-    model = DistributedDataParallel(
-        config,
-        DistributedDataParallelConfig(use_distributed_optimizer=True),
-        module,
-        pg_collection=pg_collection,
-    )
-    optimizer_config = OptimizerConfig(optimizer='adam', lr=0.001, use_distributed_optimizer=True)
-
-    if with_experts:
-        with pytest.raises(
-            ValueError, match="requires pg_collection.intra_expt_dp_gloo for the expert parameters"
-        ):
-            get_megatron_optimizer(
-                optimizer_config, [model], pg_collection=pg_collection, use_gloo_process_groups=True
-            )
-        return
-
-    optimizer = get_megatron_optimizer(
-        optimizer_config, [model], pg_collection=pg_collection, use_gloo_process_groups=True
-    )
-    (dense_optimizer,) = optimizer.chained_optimizers
-    assert dense_optimizer.data_parallel_group_gloo is pg_collection.intra_dp_cp_gloo
+    assert not hasattr(dense_optimizer, "data_parallel_group_gloo")
+    assert not hasattr(expert_optimizer, "data_parallel_group_gloo")
 
 
 @pytest.mark.skipif(not HAVE_EMERGING_OPTIMIZERS, reason="emerging_optimizers is not installed")

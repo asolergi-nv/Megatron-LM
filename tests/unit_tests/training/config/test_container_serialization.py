@@ -22,7 +22,7 @@ from megatron.training.config.mixed_precision import MixedPrecisionConfig, bf16_
 def _container():
     return InferenceConfigContainer(
         model=None,
-        checkpoint=CheckpointConfig(save="/run/save", ckpt_format="torch_dist"),
+        checkpoint=CheckpointConfig(save="/run/save"),
         inference=InferenceSetupConfig(),
     )
 
@@ -92,13 +92,13 @@ def test_no_override_is_the_plain_serialization():
 def test_an_override_replaces_the_fields_of_its_section_only():
     cfg = _container()
     plain = cfg.to_dict()
-    overrides = {"save": "/converted/torch", "ckpt_format": "torch", "verify_integrity": False}
+    overrides = {"save": "/different/run", "save_rng": False}
     kept = copy.deepcopy(overrides)
 
     result = cfg.to_dict(checkpoint=overrides)
 
-    assert result["checkpoint"]["save"] == "/converted/torch"
-    assert result["checkpoint"]["ckpt_format"] == "torch"
+    assert result["checkpoint"]["save"] == "/different/run"
+    assert result["checkpoint"]["save_rng"] is False
     assert result["checkpoint"]["_target_"] == plain["checkpoint"]["_target_"]
     assert {k: v for k, v in result["checkpoint"].items() if k not in overrides} == {
         k: v for k, v in plain["checkpoint"].items() if k not in overrides
@@ -107,7 +107,7 @@ def test_an_override_replaces_the_fields_of_its_section_only():
         k: v for k, v in plain.items() if k != "checkpoint"
     }
     # Neither the live config nor the caller's mapping is written.
-    assert cfg.checkpoint.save == "/run/save" and cfg.checkpoint.ckpt_format == "torch_dist"
+    assert cfg.checkpoint.save == "/run/save" and cfg.checkpoint.save_rng is True
     assert overrides == kept
     assert cfg.to_dict() == plain
 
@@ -115,11 +115,11 @@ def test_an_override_replaces_the_fields_of_its_section_only():
 def test_to_yaml_carries_the_overrides(tmp_path):
     cfg = _container()
     path = tmp_path / "run_config.yaml"
-    cfg.to_yaml(str(path), checkpoint={"save": "/converted/torch", "ckpt_format": "torch"})
+    cfg.to_yaml(str(path), checkpoint={"save": "/different/run", "save_rng": False})
     with open(path) as f:
         loaded = yaml.safe_load(f)
-    assert loaded["checkpoint"]["save"] == "/converted/torch"
-    assert loaded["checkpoint"]["ckpt_format"] == "torch"
+    assert loaded["checkpoint"]["save"] == "/different/run"
+    assert loaded["checkpoint"]["save_rng"] is False
     assert loaded["checkpoint"]["_target_"] == cfg.to_dict()["checkpoint"]["_target_"]
     assert cfg.checkpoint.save == "/run/save"
 

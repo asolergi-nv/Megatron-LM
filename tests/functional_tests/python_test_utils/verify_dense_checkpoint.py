@@ -62,7 +62,7 @@ def _fixture(args, *, reference=False):
         projection = torch.nn.Module()
         model.add_module("linear_fc1" if axis == 0 else "linear_fc2", projection)
         projection.weight = torch.nn.Parameter(data)
-        set_tensor_model_parallel_attributes(projection.weight, True, axis, 1)
+        set_tensor_model_parallel_attributes(projection.weight, True, axis, 2 if axis == 0 else 1)
     model.register_buffer("marker", torch.tensor([42], device="cuda", dtype=torch.int32))
     ddp = DistributedDataParallel(
         cfg,
@@ -84,7 +84,6 @@ def _fixture(args, *, reference=False):
             weight_decay=0.1,
         ),
         [ddp],
-        use_gloo_process_groups=True,
         pg_collection=pg,
     )
     progress = TrainState()

@@ -136,7 +136,6 @@ def _get_hybrid_stack_local_spec(
                 ),
             ),
             mamba_bda=get_bias_dropout_add,
-            sharded_state_dict_keys_map=mamba_state_dict_keys_map,
         ),
     )
 
@@ -151,7 +150,6 @@ def _get_hybrid_stack_local_spec(
                 ),
             ),
             self_attn_bda=get_bias_dropout_add,
-            sharded_state_dict_keys_map=gdn_state_dict_keys_map,
         ),
     )
 
@@ -171,7 +169,6 @@ def _get_hybrid_stack_local_spec(
                 ),
             ),
             self_attn_bda=get_bias_dropout_add,
-            sharded_state_dict_keys_map=transformer_state_dict_keys_map,
         ),
     )
 
@@ -222,7 +219,6 @@ def _get_hybrid_stack_local_spec(
                 ),
             ),
             mlp_bda=get_bias_dropout_add,
-            sharded_state_dict_keys_map=transformer_state_dict_keys_map,
         ),
     )
 

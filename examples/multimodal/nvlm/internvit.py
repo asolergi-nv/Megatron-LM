@@ -37,7 +37,6 @@ from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.spec_utils import ModuleSpec
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.transformer_layer import TransformerLayerSubmodules
-from megatron.core.transformer.utils import make_sharded_tensors_for_checkpoint
 from megatron.core.typed_torch import copy_signature, not_none
 from megatron.core.utils import divide
 
@@ -146,19 +145,6 @@ class InternViTRMSNorm(MegatronModule):
         output = torch.cat(tensor_list, dim=last_dim).contiguous()
 
         return output.sum(-1, keepdim=True)
-
-    def sharded_state_dict(self, prefix='', sharded_offsets=(), metadata={}):
-
-        # in InternVitSelfAttention the q_layernorm and k_layernorm weights
-        # are tensor-parallel so must be converted to sharded tensors
-        if 'q_layernorm' in prefix or 'k_layernorm' in prefix:
-            state_dict = self.state_dict(prefix='', keep_vars=True)
-            return make_sharded_tensors_for_checkpoint(
-                state_dict, prefix, {'weight': 0}, sharded_offsets
-            )
-        else:
-            return super().sharded_state_dict(prefix, sharded_offsets, metadata)
-
 
 def get_mlp_module_spec(use_te: bool = True):
     # Dense MLP w/ or w/o TE modules.

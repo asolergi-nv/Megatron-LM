@@ -22,17 +22,12 @@
 import logging
 import math
 from dataclasses import replace
-from typing import Callable, Dict, Literal, Optional, Tuple
+from typing import Callable, Literal, Optional, Tuple
 
 import torch
 import torch.nn as nn
 
 from megatron.core import ModelParallelConfig
-from megatron.core.dist_checkpointing.mapping import (
-    ShardedStateDict,
-    ShardedTensor,
-    ShardedTensorFactory,
-)
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
 from megatron.core.tensor_parallel.mappings import all_to_all_hp2sp as all2all_hp2sp
@@ -41,7 +36,6 @@ from megatron.core.tensor_parallel.mappings import (
     scatter_to_sequence_parallel_region,
 )
 from megatron.core.tensor_parallel.random import is_checkpointing
-from megatron.core.transformer.mlp import apply_swiglu_sharded_factory
 from megatron.core.utils import get_pg_rank, get_pg_size, init_method_normal
 
 from .utils import (
@@ -542,263 +536,12 @@ class ParallelLinearAdapter(nn.Module):
             if isinstance(weight := getattr(module, "weight", None), torch.Tensor)
         ]
 
-    def _expert_axis_info(self, sharded_offsets: Tuple) -> Tuple[int, int, int]:
-        """Return the global expert-axis sharding metadata for this rank."""
-
-        ep_size = get_pg_size(self.ep_group)
-        ep_rank = get_pg_rank(self.ep_group)
-        local_experts = self.local_experts_per_rank()
-        if local_experts <= 0:
-            raise ValueError(f"local_experts_per_rank must be positive, got {local_experts}")
-
-        num_global_experts = getattr(self.config, "num_moe_experts", None)
-        if num_global_experts is None:
-            num_global_experts = ep_size * local_experts
-        num_global_experts = int(num_global_experts)
-        first_expert_slot = ep_rank * local_experts
-        if first_expert_slot >= num_global_experts:
-            raise ValueError(
-                f"Invalid expert adapter sharding for {self.base_linear_name}: "
-                f"ep_rank={ep_rank}, local_experts_per_rank={local_experts}, "
-                f"num_global_experts={num_global_experts}"
-            )
-
-        expert_axis = len(sharded_offsets)
-        return expert_axis, first_expert_slot, num_global_experts
-
     def _keep_expert_extra_state(self) -> bool:
         """Keep one unsharded adapter extra-state entry."""
 
         tp_rank = get_pg_rank(self.tp_group)
         ep_rank = get_pg_rank(self.ep_group)
         return tp_rank == 0 and ep_rank == 0
-
-    def _set_expert_replica_ids(self, *state_dicts: ShardedStateDict) -> None:
-        """Mark expert adapter replicas across expert data-parallel ranks."""
-
-        edp_rank = get_pg_rank(self.expert_dp_group)
-        for state_dict in state_dicts:
-            for value in state_dict.values():
-                if not hasattr(value, "replica_id"):
-                    continue
-                replica_id = value.replica_id
-                if isinstance(replica_id, int):
-                    replica_id = (0, 0, replica_id)
-                if len(replica_id) != 3:
-                    raise ValueError(
-                        f"Expected replica_id for {self.base_linear_name} to be in "
-                        f"(PP, TP, DP) format, got: {replica_id}"
-                    )
-                dp_replica_id = (
-                    0 if getattr(value, "is_data_parallel_fully_shard", False) else edp_rank
-                )
-                value.replica_id = (*replica_id[:2], dp_replica_id)
-
-    def _apply_expert_axis_factory(
-        self, sharded_tensor: ShardedTensor, sharded_offsets: Tuple, *, split_swiglu: bool = False
-    ) -> ShardedTensorFactory:
-        """Map one shared 2D adapter tensor to this rank's global expert slots."""
-
-        expert_axis, first_expert_slot, num_global_experts = self._expert_axis_info(sharded_offsets)
-        local_experts = self.local_experts_per_rank()
-        base_prepend_axis_num = len(sharded_offsets)
-        output_prepend_axis_num = base_prepend_axis_num + 1
-        swiglu_shard_axis = 0
-
-        preserved_rank_offsets = []
-        for axis, local_axis_shape in enumerate(sharded_tensor.local_shape):
-            base_global_axis_idx = axis + base_prepend_axis_num
-            output_global_axis_idx = base_global_axis_idx + 1
-            axis_fragments = sharded_tensor.axis_fragmentations[base_global_axis_idx]
-            if axis_fragments <= 1:
-                continue
-            global_offset = sharded_tensor.global_offset[base_global_axis_idx]
-            if global_offset % local_axis_shape != 0:
-                raise ValueError(
-                    f"Cannot preserve non-integral sharding for {sharded_tensor.key}: "
-                    f"offset={global_offset}, local_axis_shape={local_axis_shape}"
-                )
-            preserved_rank_offsets.append(
-                (output_global_axis_idx, global_offset // local_axis_shape, axis_fragments)
-            )
-
-        swiglu_axis_frag = None
-        swiglu_rank_offset = None
-        base_swiglu_global_axis = swiglu_shard_axis + base_prepend_axis_num
-        output_swiglu_global_axis = swiglu_shard_axis + output_prepend_axis_num
-        if split_swiglu:
-            local_axis_size = sharded_tensor.local_shape[swiglu_shard_axis]
-            if sharded_tensor.global_offset[base_swiglu_global_axis] % local_axis_size != 0:
-                raise ValueError(
-                    f"Cannot split SwiGLU tensor {sharded_tensor.key}: "
-                    f"offset={sharded_tensor.global_offset[base_swiglu_global_axis]}, "
-                    f"local_axis_size={local_axis_size}"
-                )
-            swiglu_rank_offset = (
-                sharded_tensor.global_offset[base_swiglu_global_axis] // local_axis_size
-            )
-            swiglu_axis_frag = sharded_tensor.axis_fragmentations[base_swiglu_global_axis]
-            preserved_rank_offsets = [
-                rank_offset
-                for rank_offset in preserved_rank_offsets
-                if rank_offset[0] != output_swiglu_global_axis
-            ]
-
-        @torch.no_grad()
-        def sh_ten_build_fn(key: str, tensor: torch.Tensor, replica_id, flattened_range):
-            del flattened_range
-            sharded_tensors = []
-            for expert_index in range(local_experts):
-                expert_offset = (expert_axis, first_expert_slot + expert_index, num_global_experts)
-                if not split_swiglu:
-                    sharded_tensors.append(
-                        ShardedTensor.from_rank_offsets(
-                            key,
-                            tensor,
-                            *sharded_offsets,
-                            *preserved_rank_offsets,
-                            expert_offset,
-                            replica_id=replica_id,
-                            prepend_axis_num=output_prepend_axis_num,
-                        )
-                    )
-                    continue
-
-                tensor_w, tensor_v = torch.chunk(tensor, 2, dim=swiglu_shard_axis)
-                offset_w = (output_swiglu_global_axis, swiglu_rank_offset, swiglu_axis_frag * 2)
-                offset_v = (
-                    output_swiglu_global_axis,
-                    swiglu_rank_offset + swiglu_axis_frag,
-                    swiglu_axis_frag * 2,
-                )
-                for tensor_part, swiglu_offset in ((tensor_w, offset_w), (tensor_v, offset_v)):
-                    sharded_tensors.append(
-                        ShardedTensor.from_rank_offsets(
-                            key,
-                            tensor_part,
-                            *sharded_offsets,
-                            *preserved_rank_offsets,
-                            expert_offset,
-                            swiglu_offset,
-                            replica_id=replica_id,
-                            prepend_axis_num=output_prepend_axis_num,
-                        )
-                    )
-            return sharded_tensors
-
-        def sh_ten_merge_fn(sub_state_dict):
-            if not isinstance(sub_state_dict, list):
-                sub_state_dict = [sub_state_dict]
-            if split_swiglu:
-                if len(sub_state_dict) % 2 != 0:
-                    raise ValueError(
-                        f"Expected even number of SwiGLU shards for {sharded_tensor.key}"
-                    )
-                sub_state_dict = [
-                    torch.cat(sub_state_dict[index : index + 2], dim=swiglu_shard_axis)
-                    for index in range(0, len(sub_state_dict), 2)
-                ]
-            if len(sub_state_dict) == 1:
-                return sub_state_dict[0]
-            return torch.stack(sub_state_dict, dim=0).mean(dim=0)
-
-        return ShardedTensorFactory(
-            sharded_tensor.key,
-            sharded_tensor.data,
-            sh_ten_build_fn,
-            sh_ten_merge_fn,
-            sharded_tensor.replica_id,
-            flattened_range=sharded_tensor.flattened_range,
-        )
-
-    def sharded_state_dict(
-        self, prefix: str = "", sharded_offsets: Tuple = (), metadata: Optional[Dict] = None
-    ) -> ShardedStateDict:
-        """Create sharded state dictionary for distributed checkpointing.
-
-        Special treatment is given to the linear_fc1 adapter since tensor parallelism is
-        sharded separately for the two logical matrices (gate and up) in SwiGLU.
-
-        Args:
-            prefix: Prefix for parameter names.
-            sharded_offsets: Offsets for sharded parameters.
-            metadata: Additional metadata for sharding.
-
-        Returns:
-            Sharded state dictionary for distributed checkpointing.
-        """
-        sharded_state_dict = {}
-        # Shared grouped-expert adapters have one 2D weight per EP rank, but the
-        # checkpoint must expose the global expert axis so EP changes can reshard it.
-        # Non-grouped expert adapters already sit under .local_experts.* and keep
-        # their existing expert-DP replica metadata instead.
-        use_expert_axis = (
-            self._uses_grouped_expert_sharding()
-            and not self.use_legacy_shared_expert_adapter_checkpoint
-        )
-        split_swiglu = (
-            getattr(self, "split_output_for_checkpoint", True)
-            and "linear_fc1" in self.base_linear_name
-            and getattr(self.config, "gated_linear_unit", False)
-        )
-        linear_in_sd = self.linear_in.sharded_state_dict(
-            f"{prefix}linear_in.", sharded_offsets, metadata
-        )
-        linear_out_sd = self.linear_out.sharded_state_dict(
-            f"{prefix}linear_out.", sharded_offsets, metadata
-        )
-
-        if use_expert_axis:
-            keep_extra_state = self._keep_expert_extra_state()
-            if not keep_extra_state:
-                for sd in (linear_in_sd, linear_out_sd):
-                    for key in [k for k in sd if "_extra_state" in k]:
-                        del sd[key]
-            for key, value in list(linear_in_sd.items()):
-                if isinstance(value, ShardedTensor):
-                    linear_in_sd[key] = self._apply_expert_axis_factory(value, sharded_offsets)
-            for key, value in list(linear_out_sd.items()):
-                if isinstance(value, ShardedTensor):
-                    linear_out_sd[key] = self._apply_expert_axis_factory(
-                        value, sharded_offsets, split_swiglu=split_swiglu
-                    )
-        elif self.is_expert:
-            if get_pg_rank(self.tp_group) > 0:
-                for state_dict in (linear_in_sd, linear_out_sd):
-                    for key in [k for k in state_dict if "_extra_state" in k]:
-                        del state_dict[key]
-
-        if split_swiglu and not use_expert_axis:
-            for k, v in linear_out_sd.items():
-                if k in (f"{prefix}linear_out.weight", f"{prefix}linear_out.bias"):
-                    linear_out_sd[k] = apply_swiglu_sharded_factory(v, sharded_offsets)
-
-        # Mamba/GDN-family in_proj: Core saves the base in_proj.weight as one tensor per output
-        # section, so that checkpoint does not depend on the TP size. linear_out holds the
-        # same rows on each rank, so save it the same way.
-        if self.in_proj_split is not None:
-            key = f"{prefix}linear_out.weight"
-            sharded_tensor = linear_out_sd.get(key)
-            if isinstance(sharded_tensor, ShardedTensor):
-                sections, names = self.in_proj_split
-                if sharded_tensor.local_shape[0] != sum(sections):
-                    raise ValueError(
-                        f"{key} has {sharded_tensor.local_shape[0]} rows on this rank, but the "
-                        f"in_proj output sections {sections} add up to {sum(sections)}"
-                    )
-                from megatron.core.ssm.utils import _split_tensor_factory
-
-                linear_out_sd[key] = _split_tensor_factory(
-                    sharded_tensor, list(sections), list(names), 0
-                )
-
-        if self.is_expert:
-            self._set_expert_replica_ids(linear_in_sd, linear_out_sd)
-
-        sharded_state_dict.update(linear_in_sd)
-        sharded_state_dict.update(linear_out_sd)
-        return sharded_state_dict
-
 
 class LinearAdapter(nn.Module):
     """Delta-only LoRA adapter for a plain ``nn.Linear``.

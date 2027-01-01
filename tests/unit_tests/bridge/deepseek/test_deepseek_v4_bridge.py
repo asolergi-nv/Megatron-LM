@@ -54,7 +54,6 @@ from megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_bridge import (
     set_deepseek_v4_pipeline_model_parallel_layout,
 )
 from megatron.bridge.models.deepseek.deepseek_v4.deepseek_v4_config import DeepSeekV4ModelConfig
-from megatron.core.dist_checkpointing.core import CheckpointingConfig, save_config
 from megatron.training.config.utils import serialize_value
 from megatron.training.config.yaml_utils import safe_yaml_representers
 
@@ -128,9 +127,7 @@ def _write_run_config(model_config, directory):
         (directory / "run_config.yaml").write_text(
             yaml.safe_dump({"model": serialize_value(model_config)})
         )
-    save_config(
-        CheckpointingConfig(sharded_backend="torch_dist", sharded_backend_version=1), directory
-    )
+    (directory / ".metadata").touch()
 
 
 class TestDeepSeekV4OutputProjectionConfig:

@@ -13,7 +13,6 @@ from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner, Def
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.checkpointable import (
     copy_checkpoint_coordinates,
     set_checkpoint_coordinates,
-    split_checkpointable_tensor,
 )
 
 
@@ -121,59 +120,3 @@ def test_copy_checkpoint_coordinates():
 
     with pytest.raises(ValueError):
         copy_checkpoint_coordinates(parameter, torch.zeros(5))
-
-
-def test_split_checkpointable_tensor():
-    """Rows 6-10 of a fused (16, 4) tensor split into its two (8, 4) halves."""
-    shard = torch.arange(20.0).view(5, 4)
-    set_checkpoint_coordinates(shard, (16, 4), 6)
-
-    first, second = split_checkpointable_tensor(shard, (8, 8))
-
-    assert first.data_ptr() == shard[0:2].data_ptr()
-    torch.testing.assert_close(first, shard[0:2], rtol=0, atol=0)
-    assert first.global_shape == (8, 4)
-    assert first.global_offsets == ((6, 0),)
-    assert first.local_offsets == ((0, 0),)
-    assert first.local_sizes == ((2, 4),)
-
-    assert second.data_ptr() == shard[2:5].data_ptr()
-    torch.testing.assert_close(second, shard[2:5], rtol=0, atol=0)
-    assert second.global_shape == (8, 4)
-    assert second.global_offsets == ((0, 0),)
-    assert second.local_offsets == ((0, 0),)
-    assert second.local_sizes == ((3, 4),)
-
-
-def test_split_checkpointable_tensor_section_outside_shard():
-    """A section the shard does not reach is an empty chunk at that section's end."""
-    # Rows 0-2: the second section starts after the shard.
-    shard = torch.zeros(3, 4)
-    set_checkpoint_coordinates(shard, (16, 4), 0)
-    first, second = split_checkpointable_tensor(shard, (8, 8))
-    assert first.shape == (3, 4)
-    assert second.global_shape == (8, 4)
-    assert second.global_offsets == ((8, 0),)
-    assert second.local_offsets == ((0, 0),)
-    assert second.local_sizes == ((0, 4),)
-
-    # Rows 13-15: the first section ends before the shard.
-    shard = torch.zeros(3, 4)
-    set_checkpoint_coordinates(shard, (16, 4), 13)
-    first, second = split_checkpointable_tensor(shard, (8, 8))
-    assert first.global_shape == (8, 4)
-    assert first.global_offsets == ((8, 0),)
-    assert first.local_offsets == ((0, 0),)
-    assert first.local_sizes == ((0, 4),)
-    assert second.global_shape == (8, 4)
-    assert second.global_offsets == ((5, 0),)
-    assert second.local_offsets == ((0, 0),)
-    assert second.local_sizes == ((3, 4),)
-
-
-def test_split_checkpointable_tensor_rejects_uncovered_rows():
-    """Split sizes must add up to the logical tensor's rows."""
-    shard = torch.zeros(3, 4)
-    set_checkpoint_coordinates(shard, (16, 4), 0)
-    with pytest.raises(ValueError):
-        split_checkpointable_tensor(shard, (8, 4))

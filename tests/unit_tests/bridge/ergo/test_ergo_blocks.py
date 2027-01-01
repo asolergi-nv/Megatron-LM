@@ -361,16 +361,6 @@ def test_expert_norm_is_bitwise_the_gathered_norm(monkeypatch, dtype, counts_as,
     assert not results[1][3].any()  # weight1 has no rows
 
 
-def test_expert_norm_refuses_checkpointing_without_process_groups():
-    from types import SimpleNamespace
-
-    from megatron.bridge.models.ergo.modeling.blocks import ErgoExpertNorm
-
-    norm = ErgoExpertNorm(4, 8, 1e-5, SimpleNamespace(use_cpu_initialization=True))
-    with pytest.raises(ValueError, match="needs the experts' process groups"):
-        norm.sharded_state_dict(metadata={"dp_cp_group": None})
-
-
 @et.requires_cuda
 def test_experts_match_hf(local_fp32, hf_fp32, toy_hf_config):
     """Each route is MLP'd by its expert, normalized with that expert's scale, then weighted."""

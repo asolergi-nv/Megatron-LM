@@ -609,8 +609,6 @@ def test_explicit_inference_bootstrap_preserves_sparse_args(monkeypatch, isolate
     if aliases is not None:
         for name in ("save_optim", "save_rng", "load_optim", "load_rng"):
             setattr(args, f"no_{name}", aliases)
-        args.ckpt_fully_parallel_save = aliases
-        args.ckpt_fully_parallel_load = aliases
         args.profile = aliases
     initialize = Mock()
     monkeypatch.setattr(global_vars, "initialize_runtime_services", initialize)
@@ -629,8 +627,6 @@ def test_explicit_inference_bootstrap_preserves_sparse_args(monkeypatch, isolate
     assert cfg.checkpoint.save_rng is (not aliases)
     assert cfg.checkpoint.load_optim is (not aliases)
     assert cfg.checkpoint.load_rng is (not aliases)
-    assert cfg.checkpoint.fully_parallel_save is (True if aliases is None else aliases)
-    assert cfg.checkpoint.fully_parallel_load is bool(aliases)
     assert cfg.profiling.use_nsys_profiler is bool(aliases)
     initialize.assert_called_once_with(args, build_tokenizer=True, training=False)
     with pytest.raises(AssertionError, match="already initialized"):
@@ -702,7 +698,7 @@ def test_parse_never_replaces_launch_recipe_with_checkpoint_args(monkeypatch, is
         assert received_args.padded_vocab_size is None
         events.append("validate")
 
-    monkeypatch.setattr(checkpointing, "load_args_from_checkpoint", Mock(side_effect=AssertionError))
+    assert not hasattr(checkpointing, "load_args_from_checkpoint")
     monkeypatch.setattr(arguments, "validate_args", validate)
     runtime = Mock()
     monkeypatch.setattr(global_vars, "initialize_runtime_services", runtime)
@@ -1150,7 +1146,7 @@ def test_callback_model_config_owns_shared_inputs(
 @pytest.mark.parametrize(
     "section, name, value, error",
     [
-        ("checkpoint", "ckpt_format", "torch", "requires torch_dist"),
+        ("checkpoint", "save", "/save", "GTP sequence sharding"),
         ("ddp", None, TorchFullyShardedDataParallelConfig(), "not FSDP"),
         ("ddp", "use_megatron_fsdp", True, "not FSDP"),
         ("dist", "use_tp_pp_dp_mapping", True, "TP-PP-DP mapping"),
@@ -1480,12 +1476,10 @@ def test_llava_callback_consumes_its_model_config(
     args.seq_length, args.decoder_seq_length = 16, decoder_length
     args.context_parallel_size, args.micro_batch_size = cp_size, 2
     args.params_dtype = torch.float32
-    args.ckpt_format = "torch"
     args.transformer_impl = transformer_impl
     monkeypatch.setattr(pretrain_vlm, "get_num_image_embeddings", lambda *a, **kw: 4)
     _, padding_needed = pretrain_vlm.resolve_vlm_sequence_lengths(args)
     cfg = run_config
-    cfg.checkpoint.ckpt_format = "torch"
     cfg.model = model_config_from_args(args, model_config_cls=LLaVAModelConfig)
     cfg.model.rotary_base = 12345
     cfg.model.rope_scaling = True
@@ -2064,46 +2058,6 @@ def test_tokenizer_vocabulary_is_authoritative_when_padding(
     assert model.should_pad_vocab is False
     assert global_vars.get_tokenizer() is tokenizer
     factory.assert_called_once()
-
-
-@pytest.mark.parametrize("adapter", [gpt_config_from_args, hybrid_config_from_args])
-@pytest.mark.parametrize("cli_vocab,expected", [(None, 512), (768, 768)])
-def test_checkpoint_vocabulary_precedence_survives_runtime_setup(
-    monkeypatch, isolated_globals, adapter, cli_vocab, expected
-):
-    """Exercise real checkpoint-argument restoration, not a prefilled namespace."""
-    from megatron.training import checkpointing
-
-    parser = ArgumentParser()
-    arguments.add_megatron_arguments(parser)
-    args = parser.parse_args([])
-    args.rank = 0
-    args.load = "checkpoint"
-    args.tokenizer_type = "NullTokenizer"
-    args.vocab_size = 133
-    args.padded_vocab_size = cli_vocab
-    args.tensor_model_parallel_size = 2
-    checkpoint_args = Namespace(padded_vocab_size=512)
-    state = {"args": checkpoint_args, "checkpoint_version": 3.0}
-    monkeypatch.setattr(
-        checkpointing,
-        "_load_base_checkpoint",
-        Mock(return_value=(state, "checkpoint", False, None)),
-    )
-
-    checkpointing.load_args_from_checkpoint(args)
-    model = adapter(
-        args, config=TransformerConfig(num_layers=2, hidden_size=128, num_attention_heads=4)
-    )
-    assert model.vocab_size == expected
-    cfg = SimpleNamespace(model=model, tokenizer=_default_config_from_args(TokenizerConfig, args))
-    global_vars.set_args(args)
-    global_vars._build_tokenizer(cfg, args)
-    resolve_tokenizer_vocab_size(cfg)
-
-    assert model.vocab_size == cfg.tokenizer.padded_vocab_size == expected
-    assert model.should_pad_vocab is False
-    assert global_vars.get_tokenizer().vocab_size == 133
 
 
 @pytest.mark.parametrize("adapter", [gpt_config_from_args, hybrid_config_from_args])

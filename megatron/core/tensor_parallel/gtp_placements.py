@@ -23,7 +23,6 @@ except (ImportError, ModuleNotFoundError):
     reduce_scatter_along_first_dim = MagicMock()
     NVFP4TensorStorage = MagicMock()
 
-from megatron.core.utils import get_pg_rank, get_pg_size
 
 # ---------------------------------------------------------------------------
 # Placement contract and collective result types
@@ -79,32 +78,6 @@ class GTPPlacement(ABC):
         out_shape = list(param.size())
         out_shape[0] = out_shape[0] * param.group.size()
         return tuple(out_shape)
-
-    def apply_checkpoint_offsets(
-        self,
-        param,
-        new_offsets: list,
-        *,
-        tp_axis: int,
-        tp_rank: int,
-        tp_size: int,
-        prepend_axis_num: int,
-    ) -> None:
-        """Apply placement-specific GTP sharding offsets to checkpoint ``new_offsets``."""
-        if not self.shards_param_dim0:
-            return
-        gtp_rank = get_pg_rank(param.group)
-        gtp_remat_size = get_pg_size(param.group)
-        if tp_axis == 0:
-            # same axis as TP → one composite axis-0 offset
-            new_offsets[0] = (
-                prepend_axis_num,
-                tp_rank * gtp_remat_size + gtp_rank,
-                tp_size * gtp_remat_size,
-            )
-        else:
-            # GTP shards axis 0, TP shards a different axis → add a separate axis-0 offset
-            new_offsets.append((prepend_axis_num, gtp_rank, gtp_remat_size))
 
     def initialize_module(self, module) -> None:
         """Optional post-attach storage redistribution for a module."""

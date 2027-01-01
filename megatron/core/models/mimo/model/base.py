@@ -8,7 +8,6 @@ import torch
 
 from megatron.core._rank_utils import warn_single_rank
 from megatron.core.context_parallel import ContextParallelBatch
-from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.distributed import DistributedDataParallel
 from megatron.core.models.mimo.comm.colocated_communicator import ColocatedBridgeCommunicator
 from megatron.core.models.mimo.config import MimoModelConfig
@@ -18,7 +17,6 @@ from megatron.core.quantization.utils import get_quant_config_or_none
 from megatron.core.transformer import MegatronModule
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.spec_utils import build_module
-from megatron.core.transformer.utils import sharded_state_dict_default
 from megatron.core.utils import make_viewless_tensor, unwrap_model
 
 if TYPE_CHECKING:
@@ -174,86 +172,6 @@ class MimoModel(MegatronModule):
                     f"Refit component {label!r}: TP group disagrees with its declaration"
                 )
         return components
-
-    def sharded_state_dict(self, prefix='', sharded_offsets=(), metadata=None):
-        """Build sharded state dict, bypassing parallel_state global fallbacks.
-
-        Iterates modality_submodules manually (ModuleDict lacks sharded_state_dict)
-        and injects dp_cp_group from each module's pg_collection.
-        """
-        sharded_sd = {}
-        for name, module in self.named_children():
-            if name == 'modality_submodules':
-                # Unwrap DDP/Float16Module (each forwards sharded_state_dict without adding
-                # its own 'module.') and add the prefix per level, then call the submodule
-                # directly (which injects dp_cp_group from its pg_collection).
-                for mod_name, mod in module.items():
-                    inner = mod
-                    child_prefix = f'{prefix}{name}.{mod_name}.'
-                    while isinstance(inner, (DistributedDataParallel, Float16Module)):
-                        inner = inner.module
-                        child_prefix += 'module.'
-                    sharded_sd.update(
-                        inner.sharded_state_dict(child_prefix, sharded_offsets, metadata)
-                    )
-            else:
-                # Inject dp_cp_group from pg_collection for language_model
-                pg_src = module.module if isinstance(module, DistributedDataParallel) else module
-                pg = getattr(pg_src, 'pg_collection', None)
-                mod_metadata = metadata
-                if pg is not None:
-                    assert (
-                        hasattr(pg, 'dp_cp') and pg.dp_cp is not None
-                    ), f"pg_collection on '{name}' is missing dp_cp group"
-                    mod_metadata = dict(metadata) if metadata else {}
-                    mod_metadata['dp_cp_group'] = getattr(pg, 'dp_cp_gtp_remat', None) or pg.dp_cp
-                # Unwrap wrappers so the sharded keys match the raw load_state_dict keys.
-                inner = module
-                child_prefix = f'{prefix}{name}.'
-                while isinstance(inner, (DistributedDataParallel, Float16Module)):
-                    inner = inner.module
-                    child_prefix += 'module.'
-                module_sd = sharded_state_dict_default(
-                    inner, child_prefix, sharded_offsets, mod_metadata
-                )
-                if (
-                    name == 'language_model'
-                    and self.mimo_config.language_model_input_projections_spec
-                ):
-                    projection_specs = self.mimo_config.language_model_input_projections_spec
-                    runtime_root = f'{child_prefix}{_LANGUAGE_INPUT_PROJECTIONS_ATTR}.'
-                    input_projections = self.language_model_input_projections
-                    assert input_projections is not None
-                    for modality_name, projection in input_projections.items():
-                        module_sd.update(
-                            sharded_state_dict_default(
-                                projection,
-                                f'{runtime_root}{modality_name}.',
-                                sharded_offsets,
-                                mod_metadata,
-                            )
-                        )
-
-                    root_prefix, separator, wrapper_suffix = child_prefix.rpartition(
-                        'language_model.'
-                    )
-                    if not separator:
-                        raise ValueError(
-                            "language model prefix must contain 'language_model.', "
-                            f"got {child_prefix!r}"
-                        )
-                    apply_prefix_mapping(
-                        module_sd,
-                        {
-                            f'{runtime_root}{modality_name}.': (
-                                f'{root_prefix}modality_submodules.{modality_name}.'
-                                f'{wrapper_suffix}input_projections.0.'
-                            )
-                            for modality_name in projection_specs
-                        },
-                    )
-                sharded_sd.update(module_sd)
-        return sharded_sd
 
     @staticmethod
     def _validate_precomputed_token_indices(

@@ -263,10 +263,6 @@ class ProcessGroupCollection:
     # _EXPERT_GTP_WEIGHT_REMAT_GROUP
     expt_gtp_remat: torch.distributed.ProcessGroup = field(init=False)
 
-    # MoE layers need expt_dp group for sharded state dict
-    # we need this workaround until distributed checkpoint is refactored
-    # to have sharded_state_dict can take the PG and pass it down
-    # TODO (Hepteract): remove this once distributed checkpoint is refactored
     # _EXPERT_DATA_PARALLEL_GROUP
     expt_dp: torch.distributed.ProcessGroup = field(init=False)
 
@@ -510,7 +506,6 @@ class ProcessGroupCollection:
     def setup_process_groups_for_optimizer(
         pg_collection: Optional['ProcessGroupCollection'],
         model_chunks: List,
-        use_gloo_process_groups: bool = True,
     ):
         """
         Helper method to set up process groups for optimizer and DDP with proper validation
@@ -519,12 +514,6 @@ class ProcessGroupCollection:
         Args:
             pg_collection: Optional process group collection. If None, uses parallel_state groups.
             model_chunks: List of model chunks to extract configuration from.
-            use_gloo_process_groups: Whether to set up gloo process groups. With a
-                pg_collection, they come from its intra_dp_cp_gloo and intra_expt_dp_gloo fields.
-                A missing intra_dp_cp_gloo, or a supplied Gloo group whose ranks differ from the
-                group it mirrors, raises ValueError. intra_expt_dp_gloo may be absent, in which
-                case intra_expt_dp_group_gloo is None; get_megatron_optimizer requires it only
-                when the model has expert parameters.
 
         Returns:
             Dictionary containing all required process groups:
@@ -537,8 +526,6 @@ class ProcessGroupCollection:
                 - expt_tp_pp_group: Expert tensor-model-pipeline parallel group
                 - inter_dist_opt_group: Inter distributed optimizer group (may be None)
                 - intra_dist_opt_group: Intra distributed optimizer group (may be None)
-                - intra_dp_cp_group_gloo: Gloo version of intra_dp_cp_group (may be None)
-                - intra_expt_dp_group_gloo: Gloo version of intra_expt_dp_group (may be None)
         """
         from megatron.core import parallel_state
         from megatron.core.utils import get_model_config
@@ -563,22 +550,6 @@ class ProcessGroupCollection:
                 check_initialized=False
             )
             intra_dist_opt_group = parallel_state.get_intra_distributed_optimizer_instance_group()
-
-            # Gloo is not built under GTP_remat (the GTP_remat optimizer uses DCP); fetching the
-            # absent group would assert, so gate on gtp_active and leave the Gloo groups None.
-            gtp_active = (gtp_remat_group is not None and gtp_remat_group.size() > 1) or (
-                expt_gtp_remat_group is not None and expt_gtp_remat_group.size() > 1
-            )
-            if use_gloo_process_groups and not gtp_active:
-                intra_dp_cp_group_gloo = parallel_state.get_data_parallel_group_gloo(
-                    with_context_parallel=True, partial_data_parallel=True
-                )
-                intra_expt_dp_group_gloo = parallel_state.get_expert_data_parallel_group_gloo(
-                    partial_expert_data_parallel=True
-                )
-            else:
-                intra_dp_cp_group_gloo = None
-                intra_expt_dp_group_gloo = None
 
             # Model communication groups
             mp_group = parallel_state.get_model_parallel_group()
@@ -695,9 +666,7 @@ class ProcessGroupCollection:
                 )
             expt_tp_pp_group = pg_collection.tp_ep_pp
 
-            # EGTP-MERGED variant of tp_ep_pp: includes the egtp axis, so each EGTP peer gets a
-            # distinct rank — used for the distopt ShardedObject keys. Falls back to tp_ep_pp
-            # when not provided.
+            # Include EGTP peers in the expert model-parallel group when available.
             if 'tp_ep_pp_with_egtp_remat' in pg_set:
                 expt_tp_pp_with_egtp_remat_group = pg_collection.tp_ep_pp_with_egtp_remat
             else:
@@ -706,36 +675,6 @@ class ProcessGroupCollection:
             # GTP weight-shard groups (None when inactive); used to detect whether GTP is on.
             gtp_remat_group = getattr(pg_collection, 'gtp_remat', None)
             expt_gtp_remat_group = getattr(pg_collection, 'expt_gtp_remat', None)
-
-            # Gloo groups come from the collection. GTP_remat jobs build no Gloo groups (their
-            # optimizer uses DCP), so only those may enable Gloo without supplying the groups.
-            gtp_active = (gtp_remat_group is not None and gtp_remat_group.size() > 1) or (
-                expt_gtp_remat_group is not None and expt_gtp_remat_group.size() > 1
-            )
-            if use_gloo_process_groups and not gtp_active:
-                intra_dp_cp_group_gloo = _get_gloo_mirror_group(
-                    pg_set,
-                    'intra_dp_cp_gloo',
-                    intra_dp_cp_group,
-                    "the data-parallel group (dp_cp, or intra_dp_cp with more than one "
-                    "distributed optimizer instance)",
-                )
-                # Only expert parameters use the expert Gloo group, and whether the model has
-                # any is not known here, so a missing group is left for the caller to reject
-                # when it builds an expert optimizer. A supplied group must still mirror.
-                if intra_expt_dp_group is None or pg_set.get('intra_expt_dp_gloo') is None:
-                    intra_expt_dp_group_gloo = None
-                else:
-                    intra_expt_dp_group_gloo = _get_gloo_mirror_group(
-                        pg_set,
-                        'intra_expt_dp_gloo',
-                        intra_expt_dp_group,
-                        "the expert data-parallel group (expt_dp, or intra_expt_dp with more "
-                        "than one distributed optimizer instance)",
-                    )
-            else:
-                intra_dp_cp_group_gloo = None
-                intra_expt_dp_group_gloo = None
 
         return {
             'dp_group': dp_group,
@@ -750,8 +689,6 @@ class ProcessGroupCollection:
             'expt_tp_pp_with_egtp_remat_group': expt_tp_pp_with_egtp_remat_group,
             'inter_dist_opt_group': inter_dist_opt_group,
             'intra_dist_opt_group': intra_dist_opt_group,
-            'intra_dp_cp_group_gloo': intra_dp_cp_group_gloo,
-            'intra_expt_dp_group_gloo': intra_expt_dp_group_gloo,
         }
 
     @staticmethod
@@ -892,41 +829,6 @@ class ProcessGroupCollection:
             result['expt_gtp_remat_group'] = getattr(pg_collection, 'expt_gtp_remat', None)
 
             return result
-
-
-def _get_gloo_mirror_group(
-    pg_set: Dict,
-    gloo_group_name: str,
-    group: torch.distributed.ProcessGroup,
-    group_description: str,
-) -> torch.distributed.ProcessGroup:
-    """Return the collection's Gloo group ``gloo_group_name`` after checking it mirrors ``group``.
-
-    The distributed optimizer shards its state over ``group`` and gathers that state over the
-    Gloo group for checkpoint I/O, so both must hold the same ranks in the same order.
-    """
-    # torch resolves a None group to WORLD, which would let a WORLD Gloo group "mirror" a
-    # sharding group that was never supplied.
-    if group is None:
-        raise ValueError(
-            f"use_gloo_process_groups=True requires {group_description}, which the distributed "
-            f"optimizer shards over and pg_collection.{gloo_group_name} mirrors, but it is None."
-        )
-    gloo_group = pg_set.get(gloo_group_name)
-    if gloo_group is None:
-        raise ValueError(
-            f"use_gloo_process_groups=True requires pg_collection.{gloo_group_name}. Build the "
-            "job with Gloo process groups or pass use_gloo_process_groups=False."
-        )
-    gloo_group_ranks = torch.distributed.get_process_group_ranks(gloo_group)
-    group_ranks = torch.distributed.get_process_group_ranks(group)
-    if gloo_group_ranks != group_ranks:
-        raise ValueError(
-            f"pg_collection.{gloo_group_name} has ranks {gloo_group_ranks}, but "
-            f"{group_description}, which the distributed optimizer shards over, has ranks "
-            f"{group_ranks}. The Gloo group must hold the same ranks in the same order."
-        )
-    return gloo_group
 
 
 def resolve_gtp_remat_group(

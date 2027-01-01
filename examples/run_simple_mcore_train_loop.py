@@ -2,14 +2,13 @@
 
 import os
 from functools import partial
-from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, Tuple
 
 import torch
 from torch.optim import Adam
 from torch.utils.data import DataLoader
 
-from megatron.core import dist_checkpointing, parallel_state
+from megatron.core import parallel_state
 from megatron.core.datasets.blended_megatron_dataset_builder import BlendedMegatronDatasetBuilder
 from megatron.core.datasets.gpt_dataset import GPTDatasetConfig, MockGPTDataset
 from megatron.core.datasets.utils import compile_helpers
@@ -166,58 +165,6 @@ def forward_step_func(
     return output_tensor, partial(loss_func, loss_mask)
 
 
-def save_distributed_checkpoint(
-    checkpoint_path: str, gpt_model: torch.nn.Module
-) -> None:
-    """
-    Save a distributed checkpoint of the GPT model using Megatron-Core utilities.
-
-    This function extracts the underlying model if wrapped with DistributedDataParallel (DDP),
-    obtains its sharded state dictionary, and saves it to the specified directory using
-    Megatron-Core's distributed checkpointing mechanism.
-
-    Args:
-        checkpoint_path (str): Directory path where the checkpoint will be saved.
-        gpt_model (torch.nn.Module): The GPT model to checkpoint (may be wrapped with DDP).
-    """
-    # Access underlying model if wrapped with DDP
-    model: torch.nn.Module = (
-        gpt_model.module if hasattr(gpt_model, "module") else gpt_model
-    )
-    sharded_state_dict: Dict = model.sharded_state_dict(prefix="")
-    dist_checkpointing.save(
-        sharded_state_dict=sharded_state_dict, checkpoint_dir=checkpoint_path
-    )
-
-
-def load_distributed_checkpoint(
-    checkpoint_path: str, gpt_model: torch.nn.Module
-) -> torch.nn.Module:
-    """
-    Load a distributed checkpoint into the GPT model using Megatron-Core utilities.
-
-    This function extracts the underlying model if wrapped with DistributedDataParallel (DDP),
-    loads the checkpoint from the specified directory, and updates the model's state dictionary.
-
-    Args:
-        checkpoint_path (str): Directory path from which to load the checkpoint.
-        gpt_model (torch.nn.Module): The GPT model to load the checkpoint into (may be wrapped with DDP).
-
-    Returns:
-        torch.nn.Module: The model with loaded checkpoint weights.
-    """
-    # Access underlying model if wrapped with DDP
-    model: torch.nn.Module = (
-        gpt_model.module if hasattr(gpt_model, "module") else gpt_model
-    )
-    sharded_state_dict: Dict = model.sharded_state_dict(prefix="")
-    checkpoint: Dict = dist_checkpointing.load(
-        sharded_state_dict=sharded_state_dict, checkpoint_dir=checkpoint_path
-    )
-    model.load_state_dict(checkpoint)
-    return gpt_model
-
-
 if __name__ == "__main__":
     initialize_distributed(tensor_model_parallel_size=2, pipeline_model_parallel_size=1)
     model_parallel_cuda_manual_seed(123)
@@ -269,15 +216,3 @@ if __name__ == "__main__":
         optim.step()
 
         print(f"Iteration {iteration}: Losses reduced: {losses_reduced}")
-
-    # Saving the model
-    ckpt_path: str = os.getcwd() + "/ckpt"
-    Path(ckpt_path).mkdir(exist_ok=True)
-    save_distributed_checkpoint(gpt_model=gpt_model, checkpoint_path=ckpt_path)
-
-    # Loading the model
-    gpt_model = load_distributed_checkpoint(
-        gpt_model=gpt_model, checkpoint_path=ckpt_path
-    )
-    gpt_model.to(device)
-    print("Successfully loaded the model")

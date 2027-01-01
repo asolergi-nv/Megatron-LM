@@ -6,7 +6,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.identity_op import IdentityOp
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
@@ -15,8 +14,6 @@ from megatron.core.transformer.transformer_layer import TransformerLayer, Transf
 from megatron.core.transformer.wide_residual import (
     StreamwiseSigmoidWideResidualConnection,
     WideResidualFusionSubmoduleMixin,
-    apply_combined_residual_keys,
-    load_residual_state,
 )
 
 
@@ -171,7 +168,6 @@ class WideResidualTransformerLayer(TransformerLayer):
                 connections.residual_write_mlp, config, self.layer_number, "mlp", operation="write"
             )
 
-        self.register_load_state_dict_pre_hook(load_residual_state)
         residual_connections = [
             reader
             for reader in (self.residual_read_self_attn, self.residual_read_mlp)
@@ -209,11 +205,3 @@ class WideResidualTransformerLayer(TransformerLayer):
                     f"hidden_size={self.config.hidden_size}, got "
                     f"{connection.branch_hidden_size}."
                 )
-
-    def sharded_state_dict(
-        self, prefix: str = "", sharded_offsets: tuple = (), metadata: Optional[dict] = None
-    ) -> ShardedStateDict:
-        """Build the sharded state dict, using combined residual keys when loading them."""
-        sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
-        apply_combined_residual_keys(sharded_state_dict, prefix, metadata)
-        return sharded_state_dict

@@ -223,26 +223,6 @@ def test_logging_level_config_overrides_environment(monkeypatch, run_config):
     set_level.assert_called_once_with(20)
 
 
-def test_checkpoint_logging_does_not_override_current_run(monkeypatch, run_config):
-    from megatron.training import checkpointing
-
-    parser = ArgumentParser()
-    arguments.add_megatron_arguments(parser)
-    args = parser.parse_args([])
-    args.load = 'checkpoint'
-    args.log_interval = 17
-    saved = Namespace(log_interval=99, otel_service_name='old-run')
-    state = {'args': saved, 'iteration': 12, 'checkpoint_version': 3.0}
-    monkeypatch.setattr(
-        checkpointing,
-        '_load_base_checkpoint',
-        Mock(return_value=(state, 'checkpoint', False, None)),
-    )
-    checkpointing.load_args_from_checkpoint(args)
-    config = _default_config_from_args(LoggerConfig, args)
-    assert config.log_interval == 17 and config.otel_service_name is None
-
-
 @pytest.mark.parametrize('enabled', [False, True])
 def test_core_metric_flags_keep_cli_defaults_and_owners(enabled):
     import torch

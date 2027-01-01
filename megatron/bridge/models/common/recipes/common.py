@@ -102,8 +102,6 @@ def _pretrain_common() -> PretrainConfigContainer:
             save_interval=500,
             save=checkpoint_dir,
             load=checkpoint_dir,
-            ckpt_format="torch_dist",
-            fully_parallel_save=True,
         ),
         rng=RNGConfig(seed=1234),
     )
@@ -170,8 +168,6 @@ def _sft_common() -> PretrainConfigContainer:
             save_interval=100,
             save=checkpoint_dir,
             load=checkpoint_dir,
-            ckpt_format="torch_dist",
-            fully_parallel_save=True,
         ),
         rng=RNGConfig(seed=5678),
     )

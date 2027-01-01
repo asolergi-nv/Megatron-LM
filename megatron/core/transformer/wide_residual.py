@@ -13,8 +13,6 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict
-from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.enums import Fp8Recipe
 from megatron.core.fusions.wide_residual_shortcut import (
     PendingWideResidualWrites,
@@ -402,64 +400,6 @@ _RESIDUAL_STATE_PREFIXES = tuple(
         ("write", "retention"),
     )
 )
-
-
-def load_residual_state(
-    module, state_dict, prefix, local_metadata, strict, missing, unexpected, errors
-):
-    """Accept existing residual model keys with strict loading."""
-    # Mirror the sharded key mapping for plain checkpoints. A standalone norm moves
-    # as a whole, while a projection keeps everything except its norm weight.
-    spec = getattr(module, "submodules_config", module)
-    mappings = list(_RESIDUAL_STATE_PREFIXES)
-    for fused, original in getattr(spec, "sharded_state_dict_keys_map", {}).items():
-        if isinstance(getattr(module, fused.partition(".")[0], None), WriteReadNorm):
-            mappings.append((fused, original))
-    for key in list(state_dict):
-        for current, legacy in mappings:
-            if key.startswith(prefix + legacy):
-                state_dict[prefix + current + key[len(prefix + legacy) :]] = state_dict.pop(key)
-                break
-
-
-def has_combined_residual_keys(checkpoint_keys) -> bool:
-    """Whether a distributed checkpoint stores each residual branch as one combined module.
-
-    Such checkpoints key the read map, write map and retention of a branch under
-    residual_connection{suffix} rather than residual_read{suffix} / residual_write{suffix}.
-
-    Args:
-        checkpoint_keys: ShardedTensor keys of the checkpoint, e.g.
-            dist_checkpointing.load_tensors_metadata(checkpoint_dir).keys().
-    """
-    combined_prefixes = tuple(combined for _, combined in _RESIDUAL_STATE_PREFIXES)
-    return any(
-        key.startswith(combined) or f".{combined}" in key
-        for key in checkpoint_keys
-        for combined in combined_prefixes
-    )
-
-
-def apply_combined_residual_keys(
-    sharded_state_dict: ShardedStateDict, prefix: str, metadata: dict | None
-) -> None:
-    """Address a layer's residual tensors by their combined residual_connection{suffix} keys.
-
-    The loader sets metadata['combined_residual_keys'] for checkpoints that store each residual
-    branch as one combined module; other checkpoints keep the residual_read{suffix} /
-    residual_write{suffix} keys.
-
-    Args:
-        sharded_state_dict: The layer's sharded state dict, renamed in place.
-        prefix: The layer's state dict prefix.
-        metadata: Sharded state dict metadata from the checkpoint load, or None.
-    """
-    if not metadata or not metadata.get("combined_residual_keys"):
-        return
-    apply_prefix_mapping(
-        sharded_state_dict,
-        {f"{prefix}{split}": f"{prefix}{combined}" for split, combined in _RESIDUAL_STATE_PREFIXES},
-    )
 
 
 class StreamwiseSigmoidResidualReadout(nn.Module):
@@ -893,12 +833,10 @@ class WideResidualFusionSubmoduleMixin:
             raise ValueError(
                 f"cannot fuse layer {layer_number} ({type(self).__name__}): {exc}"
             ) from exc
-        key_map = self.sharded_state_dict_keys_map.copy()
         if len(location) == 1:
             (norm,) = location
             read_spec.params["norm_spec"] = getattr(self, norm)
             overrides = {norm: IdentityOp}
-            key_map[f"{read}.norm."] = f"{norm}."
         else:
             branch_name, projection = location
             branch = getattr(self, branch_name)
@@ -918,11 +856,9 @@ class WideResidualFusionSubmoduleMixin:
                 )
             modules = replace(modules, **{projection: linear})
             overrides = {branch_name: rebuild(branch, submodules=modules)}
-            key_map[f"{read}.weight"] = f"{branch_name}.{projection}.layer_norm_weight"
-
         if not has_outgoing:
             overrides[write] = FinalWideResidualWrite
-        submodules = replace(self, **overrides, sharded_state_dict_keys_map=key_map)
+        submodules = replace(self, **overrides)
         return submodules, branches
 
 

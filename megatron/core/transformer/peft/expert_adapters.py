@@ -30,18 +30,11 @@ import torch
 import torch.nn as nn
 
 from megatron.core import ModelParallelConfig
-from megatron.core.dist_checkpointing.mapping import LocalNonpersistentObject, ShardedStateDict
 from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.tensor_parallel import set_tensor_model_parallel_attributes
-from megatron.core.transformer.utils import make_sharded_object_for_checkpoint
-from megatron.core.utils import get_pg_rank, get_pg_size
+from megatron.core.utils import get_pg_size
 
 from .adapters import ParallelLinearAdapter
-from .checkpoint_utils import (
-    _apply_grouped_expert_swiglu_sharded_factory,
-    _divide_exact,
-    _make_grouped_expert_sharded_tensor,
-)
 from .utils import _require_process_groups, pad_seq_to_mult, unpad_seq_to_mult
 
 try:
@@ -53,6 +46,14 @@ try:
 except ImportError:
     HAVE_TE_PYTORCH_GROUPED_LINEAR = False
     HAVE_TE_FP8_GLOBAL_STATE_MANAGER = False
+
+
+def _divide_exact(value: int, divisor: int, name: str) -> int:
+    """Divide ``value`` by ``divisor`` and raise when the result would be fractional."""
+
+    if value % divisor != 0:
+        raise ValueError(f"{name}={value} must be divisible by expert TP size={divisor}")
+    return value // divisor
 
 
 class _GroupedExpertAdapterWeight(nn.Module):
@@ -573,60 +574,3 @@ class GroupedExpertLinearAdapter(nn.Module):
             start += padded_size
 
         return torch.cat(outputs, dim=0)
-
-    def sharded_state_dict(
-        self, prefix: str = "", sharded_offsets: Tuple = (), metadata: Optional[Dict] = None
-    ) -> ShardedStateDict:
-        """Create sharded state dictionary for grouped-expert adapter weights."""
-
-        sharded_state_dict = {}
-        linear_in_sd = {
-            f"{prefix}linear_in.weight": _make_grouped_expert_sharded_tensor(
-                self.linear_in.weight,
-                f"{prefix}linear_in.weight",
-                tp_axis=self._linear_in_tp_axis,
-                sharded_offsets=sharded_offsets,
-                pg_collection=self.pg_collection,
-            )
-        }
-        linear_out_sd = {
-            f"{prefix}linear_out.weight": _make_grouped_expert_sharded_tensor(
-                self.linear_out.weight,
-                f"{prefix}linear_out.weight",
-                tp_axis=self._linear_out_tp_axis,
-                sharded_offsets=sharded_offsets,
-                pg_collection=self.pg_collection,
-            )
-        }
-
-        if "linear_fc1" in self.base_linear_name and getattr(
-            self.config, "gated_linear_unit", False
-        ):
-            singleton_local_shards = (metadata or {}).get("singleton_local_shards", False)
-            linear_out_key = f"{prefix}linear_out.weight"
-            linear_out_sd[linear_out_key] = _apply_grouped_expert_swiglu_sharded_factory(
-                linear_out_sd[linear_out_key], sharded_offsets, singleton_local_shards
-            )
-
-        sharded_state_dict.update(linear_in_sd)
-        sharded_state_dict.update(linear_out_sd)
-        # A helper has one FP8 slot per local expert. Retain this local grouping
-        # on resume, just as TE's grouped-linear extra state does.
-        key = f"{prefix}_extra_state"
-        if hasattr(self.config, "fp8") and (
-            self.config.fp8 is None
-            or self.config.fp8_recipe in ("tensorwise", "mxfp8", "blockwise")
-        ):
-            sharded_state_dict[key] = LocalNonpersistentObject(self.get_extra_state())
-            return sharded_state_dict
-        offsets = (
-            *sharded_offsets,
-            (len(sharded_offsets), get_pg_rank(self.ep_group), get_pg_size(self.ep_group)),
-        )
-        sharded_state_dict[key] = make_sharded_object_for_checkpoint(
-            self.get_extra_state(),
-            key,
-            offsets,
-            replica_id=(0, get_pg_rank(self.expert_tp_group), get_pg_rank(self.expert_dp_group)),
-        )
-        return sharded_state_dict

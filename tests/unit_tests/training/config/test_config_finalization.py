@@ -883,7 +883,6 @@ def test_megatron_fsdp_finalization(
     transformer.deallocate_pipeline_outputs = model_overrides
     run_config.model = GPTModelConfig(transformer=transformer, vocab_size=128, seq_length=16)
     run_config.train.micro_batch_size = 1
-    run_config.checkpoint.ckpt_format = "fsdp_dtensor"
     ddp = run_config.ddp
     ddp.use_megatron_fsdp = True
     ddp.megatron_fsdp_version = version
@@ -1167,19 +1166,16 @@ def test_frozen_validation_ignores_optimizer_local_overlap_prerequisites(run_con
     assert run_config.to_dict() == before
 
 
-@pytest.mark.parametrize("checkpoint_case", ["legacy_without_gloo", "parameter_only_save"])
-def test_frozen_checkpoint_validation_uses_the_effective_optimizer(run_config, checkpoint_case):
+def test_frozen_checkpoint_validation_uses_the_effective_optimizer(run_config):
     run_config.train.freeze_all_layers = True
     run_config.optimizer.use_distributed_optimizer = True
     run_config.optimizer.overlap_param_gather = True
-    if checkpoint_case == "legacy_without_gloo":
-        run_config.checkpoint.ckpt_format = "torch"
-        run_config.dist.use_gloo_process_groups = False
-    else:
-        run_config.checkpoint.save = "/save"
-        run_config.checkpoint.save_params_interval = 2
+    run_config.checkpoint.save = "/save"
+    run_config.checkpoint.save_params_interval = 2
     before = copy.deepcopy(run_config.to_dict())
-    run_config.validate()
+    # Freezing the model disables distributed Adam and its master weights.
+    with pytest.raises(ValueError, match="requires distributed Adam"):
+        run_config.validate()
     assert run_config.to_dict() == before
 
 
@@ -1201,24 +1197,22 @@ def test_frozen_validation_preserves_layer_wise_optimizer_selection(run_config, 
 
 
 @pytest.mark.parametrize(
-    "overlap_grad_reduce,overlap_optimizer_step,checkpoint_format,error",
+    "overlap_grad_reduce,overlap_optimizer_step,error",
     [
-        (False, False, "torch_dist", "overlap-grad-reduce"),
-        (True, True, "torch_dist", "distributed checkpointing"),
-        (True, True, "torch", "interleaved pipeline parallelism"),
-        (True, False, "torch_dist", None),
-        (True, True, "torch", None),
+        (False, False, "overlap-grad-reduce"),
+        (True, True, "interleaved pipeline parallelism"),
+        (True, False, None),
+        (True, True, None),
     ],
 )
 def test_unfrozen_training_retains_optimizer_overlap_validation(
-    run_config, overlap_grad_reduce, overlap_optimizer_step, checkpoint_format, error
+    run_config, overlap_grad_reduce, overlap_optimizer_step, error
 ):
     run_config.train.micro_batch_size = 1
     run_config.optimizer.use_distributed_optimizer = True
     run_config.optimizer.overlap_param_gather = True
     run_config.optimizer.overlap_param_gather_with_optimizer_step = overlap_optimizer_step
     run_config.ddp.overlap_grad_reduce = overlap_grad_reduce
-    run_config.checkpoint.ckpt_format = checkpoint_format
     if overlap_optimizer_step and error is None:
         transformer = run_config.model.transformer
         transformer.num_layers = 4

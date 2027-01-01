@@ -55,7 +55,6 @@ class TestDistillationConfigFromArgs:
         args = make_modelopt_test_args(
             export_kd_teacher_load=str(tmp_path),
             export_kd_teacher_model_config=str(teacher_yaml),
-            export_kd_teacher_ckpt_format="torch_dist",
             export_kd_cfg=str(kd_yaml),
         )
         student = mc.modelopt_model_config_from_args(args)
@@ -63,7 +62,6 @@ class TestDistillationConfigFromArgs:
         distillation = mc.distillation_config_from_args(args, student)
 
         assert distillation.teacher_load == str(tmp_path)
-        assert distillation.teacher_ckpt_format == "torch_dist"
         assert distillation.loss == {
             "logit_kl_temperature": 2.0,
             "intermediate_layer_pairs": [["a", "b", "mse"]],
@@ -315,7 +313,6 @@ class TestModelOptModelConfigFromArgs:
 
         events = []
         for name in (
-            "restore_modelopt_state_hook",
             "qad_freeze_hook",
             "lsq_hook",
             "te_load_state_dict_hook",
@@ -351,7 +348,7 @@ class TestModelOptModelConfigFromArgs:
         config.pre_wrap_hooks.append(freeze)
         run_config.model = config
         run_config.distillation = distillation
-        run_config.checkpoint = CheckpointConfig(load="/ckpt/student", ckpt_format="torch_dist")
+        run_config.checkpoint = CheckpointConfig(load="/ckpt/student")
 
         class ReachedBuilder(Exception):
             pass
@@ -377,7 +374,6 @@ class TestModelOptModelConfigFromArgs:
                 training.setup_model_and_optimizer(Mock(), cfg_container=run_config)
             compose_hooks(built_configs[-1].pre_wrap_hooks)([Mock()])
         expected = [
-            "restore_modelopt_state_hook",
             "qad_freeze_hook",
             "lsq_hook",
             "te_load_state_dict_hook",
@@ -478,32 +474,6 @@ class TestModelType:
         )
         compose_hooks(model_hooks.modelopt_setup_hooks(config))([Mock()])
         assert te_hook.called is not default_te_spec
-
-
-class TestModelOptCheckpointSelection:
-    @pytest.mark.parametrize(
-        "load, load_has_checkpoint, expected",
-        [(None, False, "/pretrained"), ("/ckpt", False, "/pretrained"), ("/ckpt", True, "/ckpt")],
-    )
-    def test_hooks_follow_pretrained_checkpoint(
-        self, monkeypatch, load, load_has_checkpoint, expected
-    ):
-        from megatron.training import checkpointing
-        from megatron.training.config.training_config import CheckpointConfig
-
-        def checkpoint_exists(path, *, ckpt_step=None):
-            return path == "/pretrained" or (load_has_checkpoint and path == load)
-
-        restore = Mock(return_value=lambda models: models)
-        monkeypatch.setattr(model_hooks, "restore_modelopt_state_hook", restore)
-        monkeypatch.setattr(model_hooks, "lsq_hook", lambda *_: lambda models: models)
-        monkeypatch.setattr(checkpointing, "checkpoint_exists", checkpoint_exists)
-        config = mc.modelopt_model_config_from_args(make_modelopt_test_args())
-        checkpoint = CheckpointConfig(
-            load=load, pretrained_checkpoint="/pretrained", ckpt_format="torch_dist"
-        )
-        model_hooks.modelopt_setup_hooks(config, checkpoint)
-        restore.assert_called_once_with(expected, checkpoint)
 
 
 class TestLoadTeacherModelConfig:
@@ -642,7 +612,7 @@ class TestKdConvertHookDoesNotLoadTeacherWeights:
             patch.object(model_hooks, "_build_teacher") as build_teacher,
             patch.object(model_hooks, "mtd") as mtd,
             patch.object(model_hooks, "mtd_mcore"),
-            patch("megatron.post_training.checkpointing.load_checkpoint") as load_checkpoint,
+            patch("megatron.post_training.checkpointing.load_weights") as load_weights,
             patch(
                 "megatron.post_training.checkpointing.load_kd_teacher_checkpoint"
             ) as load_teacher,
@@ -651,7 +621,7 @@ class TestKdConvertHookDoesNotLoadTeacherWeights:
 
         build_teacher.assert_called_once()
         assert converted == [mtd.convert.return_value]
-        load_checkpoint.assert_not_called()
+        load_weights.assert_not_called()
         load_teacher.assert_not_called()
 
 
@@ -689,180 +659,22 @@ class TestModelOptMtpSpec:
 
 
 class TestTeacherCheckpointConfig:
-    @pytest.fixture(autouse=True)
-    def _teacher_checkpoint_exists(self, monkeypatch):
+    def test_teacher_uses_its_own_model_only_directory(self):
         from megatron.post_training import checkpointing
 
-        monkeypatch.setattr(checkpointing, "checkpoint_exists", lambda path: True)
-
-    def test_missing_teacher_checkpoint_raises(self, monkeypatch):
-        from megatron.post_training import checkpointing
-
-        monkeypatch.setattr(checkpointing, "checkpoint_exists", lambda path: False)
-        with (
-            patch.object(checkpointing, "load_checkpoint") as load_checkpoint,
-            pytest.raises(FileNotFoundError, match="/mistyped"),
-        ):
-            checkpointing.load_kd_teacher_checkpoint(
-                [Mock()], DistillationConfig(teacher_load="/mistyped")
-            )
-        load_checkpoint.assert_not_called()
-
-    @pytest.mark.parametrize("fail", [False, True])
-    @pytest.mark.parametrize("non_persistent_ckpt_type", ["global", "local"])
-    def test_teacher_load_is_isolated_from_student_policy(self, fail, non_persistent_ckpt_type):
-        from megatron.post_training import checkpointing
-        from megatron.training.config import CheckpointConfig
-
-        args = Namespace(
-            finetune=False, ckpt_format="torch", export_kd_teacher_load="/stale", ckpt_step=5
-        )
-        checkpoint = CheckpointConfig(
-            load="/student",
-            ckpt_format="torch",
-            ckpt_step=10,
-            pretrained_checkpoint="/student-fallback",
-            non_persistent_ckpt_type=non_persistent_ckpt_type,
-        )
-        original = vars(checkpoint).copy()
         teacher = Mock()
-        student = Mock(teacher_model=teacher)
-        config = DistillationConfig(teacher_load="/configured", teacher_ckpt_format="torch_dist")
+        wrapped = Mock(teacher_model=teacher)
+        config = DistillationConfig(teacher_load="/teacher")
+        with patch.object(checkpointing, "load_weights") as read:
+            checkpointing.load_kd_teacher_checkpoint([wrapped], config)
+            read.assert_called_once_with([teacher], "/teacher")
 
-        def load(models, optimizer, scheduler, **kwargs):
-            assert models == [teacher]
-            assert optimizer is None and scheduler is None
-            assert kwargs == dict(
-                load_dir="/configured",
-                finetune=True,
-                load_optim=False,
-                load_rng=False,
-                ckpt_format="torch_dist",
-                ckpt_step=None,
-                pretrained_checkpoint=None,
-                non_persistent_ckpt_type=None,
-            )
-            assert vars(checkpoint) == original
-            assert args.ckpt_step == 5 and args.export_kd_teacher_load == "/stale"
-            if fail:
-                raise RuntimeError("load failed")
-
-        with (
-            patch.object(checkpointing, "get_args", return_value=args),
-            patch.object(checkpointing, "unwrap_model", return_value=student),
-            patch.object(checkpointing, "load_checkpoint", side_effect=load) as load_checkpoint,
-        ):
-            if fail:
-                with pytest.raises(RuntimeError, match="load failed"):
-                    checkpointing.load_kd_teacher_checkpoint(
-                        [student], config, student_checkpoint=checkpoint
-                    )
-            else:
-                checkpointing.load_kd_teacher_checkpoint(
-                    [student], config, student_checkpoint=checkpoint
-                )
-        load_checkpoint.assert_called_once()
-        assert vars(checkpoint) == original
-        assert vars(args) == dict(
-            finetune=False, ckpt_format="torch", export_kd_teacher_load="/stale", ckpt_step=5
-        )
-
-    @pytest.mark.parametrize("non_persistent_type", ["global", "local"])
-    @pytest.mark.parametrize("tracker", ["7", "release"])
-    def test_teacher_reads_its_own_tracker(
-        self, monkeypatch, tmp_path, run_config, non_persistent_type, tracker
-    ):
-        """Exercise load_checkpoint and its base reader up to the tensor-storage boundary."""
-        from megatron.post_training import checkpointing
-        from megatron.training import checkpointing as training_checkpointing
-
-        teacher_dir = tmp_path / "teacher"
-        teacher_dir.mkdir()
-        (teacher_dir / "latest_checkpointed_iteration.txt").write_text(tracker)
-        non_persistent_dir = tmp_path / "student-non-persistent"
-        non_persistent_dir.mkdir()
-        (non_persistent_dir / "latest_checkpointed_iteration.txt").write_text("1000")
-        checkpoint = run_config.checkpoint
-        checkpoint.load = "/student"
-        checkpoint.ckpt_format = "torch_dist"
-        checkpoint.ckpt_step = 50
-        checkpoint.pretrained_checkpoint = "/student-fallback"
-        checkpoint.non_persistent_ckpt_type = non_persistent_type
-        checkpoint.non_persistent_global_ckpt_dir = str(non_persistent_dir)
-        original = vars(checkpoint).copy()
-        args = Namespace()
-        reads = []
-
-        def read(directory, args, rank0, state_dict, iteration, release, **kwargs):
-            reads.append((directory, rank0, iteration, release))
-            return None, "", False, None
-
-        monkeypatch.setattr(training_checkpointing, "get_args", lambda: args)
-        monkeypatch.setattr(training_checkpointing, "unwrap_model", lambda models: models)
-        monkeypatch.setattr(
-            training_checkpointing, "_get_checkpoint_format", Mock(return_value="torch_dist")
-        )
-        monkeypatch.setattr(training_checkpointing, "_load_global_dist_base_checkpoint", read)
-        teacher = Mock()
-        monkeypatch.setattr(checkpointing, "unwrap_model", lambda model: model)
-        checkpointing.load_kd_teacher_checkpoint(
-            [Mock(teacher_model=teacher)],
-            DistillationConfig(teacher_load=str(teacher_dir)),
-            student_checkpoint=checkpoint,
-        )
-        iteration, release = (7, False) if tracker == "7" else (0, True)
-        assert reads == [
-            (str(teacher_dir), True, iteration, release),
-            (str(teacher_dir), False, iteration, release),
-        ]
-        assert vars(checkpoint) == original and vars(args) == {}
-
-    def test_no_distillation_ignores_legacy_teacher_flag(self):
+    def test_skip_without_distillation(self):
         from megatron.post_training import checkpointing
 
-        with (
-            patch.object(checkpointing, "get_run_config", side_effect=AssertionError("no run")),
-            patch.object(checkpointing, "get_args", side_effect=AssertionError("no args")),
-            patch.object(checkpointing, "load_checkpoint") as load_checkpoint,
-        ):
+        with patch.object(checkpointing, "load_weights") as read:
             checkpointing.load_kd_teacher_checkpoint([Mock()], None)
-        load_checkpoint.assert_not_called()
-
-    @pytest.mark.parametrize("registered", [False, True])
-    def test_student_checkpoint_format_when_teacher_format_unset(self, registered):
-        from megatron.post_training import checkpointing
-        from megatron.training.config import CheckpointConfig
-
-        checkpoint = CheckpointConfig(ckpt_format="torch_dist")
-        with (
-            patch.object(
-                checkpointing, "get_run_config", return_value=Namespace(checkpoint=checkpoint)
-            ),
-            patch.object(checkpointing, "unwrap_model"),
-            patch.object(checkpointing, "load_checkpoint") as load,
-        ):
-            checkpointing.load_kd_teacher_checkpoint(
-                [Mock()],
-                DistillationConfig(teacher_load="/teacher"),
-                student_checkpoint=None if registered else checkpoint,
-            )
-        assert load.call_args.kwargs["ckpt_format"] == "torch_dist"
-
-    def test_modelopt_state_uses_explicit_checkpoint_policy(self):
-        from megatron.post_training import checkpointing
-        from megatron.training.config import CheckpointConfig
-
-        args = Namespace(load="/student", ckpt_format="torch_dist")
-        checkpoint = CheckpointConfig(load="/configured", ckpt_format="torch", ckpt_step=10)
-        with (
-            patch.object(checkpointing, "get_args", return_value=args),
-            patch.object(checkpointing, "get_run_config", side_effect=AssertionError("no run")),
-            patch.object(
-                checkpointing, "_load_base_checkpoint", return_value=({}, None, None, None)
-            ) as load,
-        ):
-            checkpointing.load_modelopt_state(Mock(), "/explicit", checkpoint=checkpoint)
-        load.assert_called_once_with("/explicit", args, rank0=False, checkpoint=checkpoint)
+            read.assert_not_called()
 
 
 class TestConfigurationDrivenKDLoss:

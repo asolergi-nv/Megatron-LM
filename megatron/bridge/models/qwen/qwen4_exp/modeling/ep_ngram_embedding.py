@@ -36,7 +36,6 @@ import torch.distributed as dist
 from torch import Tensor, nn
 
 if TYPE_CHECKING:
-    from megatron.core.dist_checkpointing.mapping import ShardedStateDict
     from megatron.core.transformer.transformer_config import TransformerConfig
 
 
@@ -178,24 +177,3 @@ class FrozenEPNgramEmbedding(nn.Module):
         output = torch.empty_like(returned)
         output.index_copy_(0, order, returned)
         return output.view(*row_ids.shape, self.embedding_dim)
-
-    def sharded_state_dict(
-        self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict | None = None
-    ) -> ShardedStateDict:
-        """Keep the original single-table logical key with EP rows and EDP replicas."""
-        from megatron.core.dist_checkpointing.mapping import ShardedTensor
-
-        del metadata
-        if sorted(axis for axis, _, _ in sharded_offsets) != list(range(len(sharded_offsets))):
-            raise ValueError("Only prepended sharded offsets are supported for the n-gram table")
-        key = f"{prefix}weight"
-        return {
-            key: ShardedTensor.from_rank_offsets(
-                key,
-                self.weight,
-                *sharded_offsets,
-                (len(sharded_offsets), self.ep_rank, self.ep_size),
-                replica_id=(0, 0, dist.get_rank(self.expt_dp_group)),
-                prepend_axis_num=len(sharded_offsets),
-            )
-        }

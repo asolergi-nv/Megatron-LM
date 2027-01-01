@@ -7,7 +7,6 @@ import re
 import signal
 import sys
 from argparse import Namespace
-from datetime import timedelta
 
 import torch
 
@@ -567,7 +566,7 @@ def build_telemetry_resource_attrs(args, *, include_training: bool = True):
     # Process tags in Jaeger, making it easy to identify and compare runs.
     cfg = get_run_config()
     resource_attrs = {'dl.local_rank': cfg.dist.local_rank}
-    resource_attrs['megatron.ckpt_format'] = cfg.checkpoint.ckpt_format
+    resource_attrs['megatron.ckpt_format'] = 'dcp'
     fields = []
     if include_training:
         resource_attrs['dl.data_parallel.size'] = cfg.get_data_parallel_size()

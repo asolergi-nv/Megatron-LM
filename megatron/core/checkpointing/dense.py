@@ -11,7 +11,7 @@ from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.optimizer.optimizer import get_param_group_identifier_tuple
 from megatron.core.utils import unwrap_model
 
-from .layout import Layout
+from .layout import checkpoint_view, global_shape
 
 
 @dataclass(frozen=True)
@@ -19,7 +19,8 @@ class Weight:
     """A logical name and TP layout shared by the master and both moments."""
 
     name: str
-    layout: Layout
+    tp_rank: int
+    tp_size: int
     primary: bool
 
 
@@ -29,15 +30,6 @@ def _global_name(module, name: str) -> str:
     _, _, index, tail = name.split(".", 3)
     layer = module.decoder.layers[int(index)]
     return f"decoder.layers.{layer.layer_number - 1}.{tail}"
-
-
-def _layout(module, name, tensor, tp_rank, tp_size):
-    axis = tensor.partition_dim if getattr(tensor, "tensor_model_parallel", False) else None
-    blocks = getattr(tensor, "partition_stride", 1) if axis is not None else 1
-    if axis == 0 and name.endswith(("linear_fc1.weight", "linear_fc1.bias")):
-        if getattr(module.config, "gated_linear_unit", False):
-            blocks = 2
-    return Layout(tuple(tensor.shape), axis, tp_rank, tp_size, blocks)
 
 
 def model_layout(model):
@@ -56,10 +48,9 @@ def model_layout(model):
             )
             if tied:
                 name = "embedding.word_embeddings.weight"
-            layout = _layout(module, name, param, rank, size)
             # Select one complete DP partition of each replicated tensor.
-            primary = not tied and (layout.axis is not None or rank == 0)
-            weights[param] = Weight(name, layout, primary)
+            primary = not tied and (getattr(param, "tensor_model_parallel", False) or rank == 0)
+            weights[param] = Weight(name, rank, size, primary)
 
         for prefix, child in module.named_modules():
             for leaf, value in child.named_buffers(recurse=False):
@@ -155,20 +146,22 @@ class DenseState:
     def expected(self, include_optimizer):
         """Check all local model parameters, even when this rank owns no optimizer slice."""
         for param, weight in self.weights.items():
-            yield f"model.{weight.name}", weight.layout.global_shape, torch.float32
+            yield f"model.{weight.name}", global_shape(param, weight.tp_size), torch.float32
             if include_optimizer and param.requires_grad:
                 for field in ("exp_avg", "exp_avg_sq"):
-                    yield f"optimizer.state.{weight.name}.{field}", weight.layout.global_shape, torch.float32
+                    yield f"optimizer.state.{weight.name}.{field}", global_shape(
+                        param, weight.tp_size
+                    ), torch.float32
         for name, value in self.buffers.items():
             yield f"model.{name}", tuple(value.shape), value.dtype
 
     @torch.no_grad()
-    def tensors(self, include_optimizer, *, restore=None):
+    def tensors(self, include_optimizer, *, restore=None, local=False):
         """Build the flat DCP state dict directly from local ranges, never from buckets."""
         result = {f"model.{k}": v for k, v in self.buffers.items()}
         aliases = []
-        for param, weight in self.weights.items():
-            if restore is None and not weight.primary:
+        for index, (param, weight) in enumerate(self.weights.items()):
+            if not local and restore is None and not weight.primary:
                 continue
             key = f"model.{weight.name}"
             if not param.requires_grad or not self.has_optimizer:
@@ -186,7 +179,15 @@ class DenseState:
 
             for field, value in fields.items():
                 fqn = key if field == "param" else f"optimizer.state.{weight.name}.{field}"
-                view = weight.layout.bind(value, start, restore=restore)
+                if local:
+                    # Local recovery always uses the same ranks and optimizer ranges.
+                    # Tied weights on virtual PP stages can share an FQN but own
+                    # different physical slices. Local snapshots preserve both.
+                    result[f"local.{index}.{start}.{fqn}"] = value.detach()
+                    continue
+                view = checkpoint_view(
+                    param, value, weight.tp_rank, weight.tp_size, start, restore=restore
+                )
                 if fqn in result:
                     # Tied embeddings can appear twice on the same virtual pipeline rank.
                     source = result[fqn]

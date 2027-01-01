@@ -365,11 +365,6 @@ hybrid_stack_spec = ModuleSpec(
                     ),
                 ),
                 self_attn_bda=get_bias_dropout_add,
-                sharded_state_dict_keys_map={
-                    "self_attention.linear_q_down_proj.layer_norm_": "input_layernorm.",
-                    "self_attention.linear_kv_down_proj.layer_norm_": "input_layernorm.",
-                    "self_attention.linear_qkv_down_proj.layer_norm_": "input_layernorm.",
-                },
             ),
         ),
         # Started with spec from gpt_layer_specs.py
@@ -578,11 +573,6 @@ hybrid_inference_stack_spec = ModuleSpec(
                     ),
                 ),
                 self_attn_bda=get_bias_dropout_add,
-                sharded_state_dict_keys_map={
-                    "self_attention.linear_q_down_proj.layer_norm_": "input_layernorm.",
-                    "self_attention.linear_kv_down_proj.layer_norm_": "input_layernorm.",
-                    "self_attention.linear_qkv_down_proj.layer_norm_": "input_layernorm.",
-                },
             ),
         ),
         # Started with spec from gpt_layer_specs.py

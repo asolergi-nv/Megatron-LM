@@ -27,7 +27,7 @@ def test_full_parser_has_no_duplicate_option_strings():
 def test_native_checkpoint_options():
     parser = arguments._add_checkpointing_args(ArgumentParser(allow_abbrev=False))
     policy = checkpoint_config_from_args(parser.parse_args([]))
-    assert policy.ckpt_format == "dcp"
+    assert not hasattr(policy, "ckpt_format")
     assert policy.load_optim and policy.save_optim and policy.load_rng and policy.save_rng
     policy = checkpoint_config_from_args(
         parser.parse_args(
@@ -42,6 +42,8 @@ def test_native_checkpoint_options():
 @pytest.mark.parametrize(
     "args",
     [
+        ["--ckpt-format", "torch"],
+        ["--ckpt-format", "dcp"],
         ["--ckpt-format", "torch_dist"],
         ["--ckpt-format", "torch_dcp"],
         ["--ckpt-format", "fsdp_dtensor"],

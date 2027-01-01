@@ -44,7 +44,6 @@ from megatron.training.utils import (
     is_hybrid_model,
     print_rank_0,
     setup_multi_storage_client,
-    update_use_dist_ckpt,
     warn_rank_0,
 )
 
@@ -409,7 +408,6 @@ def validate_args(args, defaults={}):
     # validate model config args from heterogeneous config (if provided).
     validate_model_config_args_from_heterogeneous_config(args)
 
-    update_use_dist_ckpt(args)
 
     # Resolve the actual weight degree before deriving the rank layout. Independent
     # sample count is computed separately below, including when CP overlaps GTP.
@@ -671,7 +669,7 @@ def validate_args(args, defaults={}):
 
     if args.hybrid_layer_pattern is not None:
         # Derive num_layers from pattern; hybrid_layer_pattern always overrides --num-layers when
-        # both are present (e.g. when loading from checkpoint with --use-checkpoint-args).
+        # both are present.
         num_layers_in_pattern = get_hybrid_total_layer_count(args.hybrid_layer_pattern)
         if args.num_layers is not None and args.num_layers != num_layers_in_pattern:
             warn_rank_0(
@@ -2889,10 +2887,10 @@ def _add_learning_rate_args(parser):
 
 
 def _add_checkpointing_args(parser):
-    from megatron.training.config.training_config import CheckpointOptions
+    from megatron.training.config.training_config import CheckpointConfig
 
     ckpt_factory = ArgumentGroupFactory(
-        CheckpointOptions, exclude=["save_optim", "save_rng", "load_optim", "load_rng"]
+        CheckpointConfig, exclude=["save_optim", "save_rng", "load_optim", "load_rng"]
     )
     group = ckpt_factory.build_group(parser, "checkpointing")
 
@@ -3049,7 +3047,7 @@ def _add_distributed_args(parser):
                        help='Layout of LayerWise-managed parameters. padded (default) uses '
                        'equal-size shards and reduce-scatters gradients. compact removes shard '
                        'padding, all-reduces gradients and gathers whole parameters from their '
-                       'owners. Both layouts load the same torch_dist optimizer checkpoints.')
+                       'owners.')
     group.add_argument('--use-nccl-ub', action='store_true', dest='nccl_ub',
                        help='Use the userbuffer registration for DP/FSDP communication buffers.'
                        'This option will reduce GPU SM usage for the DP/FSDP communication,'

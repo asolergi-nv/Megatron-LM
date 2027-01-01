@@ -25,7 +25,6 @@ from torch import Tensor, nn
 from torch.autograd.function import FunctionCtx
 from torch.utils.checkpoint import checkpoint
 
-from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.models.backends import get_backend
 from megatron.core.models.hybrid.hybrid_block import HybridStack, HybridStackSubmodules
 from megatron.core.process_groups_config import ProcessGroupCollection
@@ -48,11 +47,6 @@ from megatron.core.transformer.transformer_layer import (
     TransformerLayer,
     TransformerLayerSubmodules,
 )
-from megatron.core.transformer.utils import (
-    ensure_metadata_has_dp_cp_group,
-    make_sharded_tensors_for_checkpoint,
-)
-from megatron.core.utils import get_pg_rank, get_pg_size
 
 # :class:`ErgoNorm` ``output_dtype`` that resolves to ``config.params_dtype`` at build time.
 PARAMS_DTYPE = "params_dtype"
@@ -321,42 +315,6 @@ class ErgoExpertNorm(nn.Module):
         normalized = F.rms_norm(hidden_states.float(), (hidden_states.shape[-1],), eps=self.eps)
         return _ExpertScale.apply(normalized, expert_ids, hidden_states.dtype, *weights)
 
-    def sharded_state_dict(
-        self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict | None = None
-    ) -> dict:
-        """Key each ``weight{i}`` by its global expert index, as ``TEGroupedLinear`` does."""
-        if self.pg_collection is None:
-            raise ValueError("ErgoExpertNorm needs the experts' process groups to be checkpointed.")
-        ep_group, dp_group = self.pg_collection.ep, self.pg_collection.expt_dp
-        metadata = ensure_metadata_has_dp_cp_group(metadata)
-        singleton_local_shards = metadata.get("singleton_local_shards", False)
-        num_global_experts = get_pg_size(ep_group) * self.num_local_experts
-        local_expert_offset = get_pg_rank(ep_group) * self.num_local_experts
-        ep_axis = len(sharded_offsets)
-        state = self.state_dict(prefix="", keep_vars=True)
-        sharded = {}
-        for local_index in range(self.num_local_experts):
-            global_index = local_expert_offset + local_index
-            if singleton_local_shards:
-                key_prefix, offsets = f"{global_index}.{prefix}", sharded_offsets
-            else:
-                key_prefix = prefix
-                offsets = (*sharded_offsets, (ep_axis, global_index, num_global_experts))
-            sub = make_sharded_tensors_for_checkpoint(
-                {"weight": state[f"weight{local_index}"]},
-                key_prefix,
-                {},
-                offsets,
-                tp_group=self.pg_collection.expt_tp,
-                dp_cp_group=metadata["dp_cp_group"],
-            )
-            tensor = sub[f"{key_prefix}weight"]
-            # Replicated over the expert data-parallel group, like the expert weights.
-            tensor.replica_id = (*tensor.replica_id[:2], get_pg_rank(dp_group))
-            sharded[f"{prefix}weight{local_index}"] = tensor
-        return sharded
-
-
 class ErgoExperts:
     """Experts mixin that applies the routing weight after the per-expert output norm.
 
@@ -407,29 +365,9 @@ class ErgoExperts:
 class ErgoSequentialExperts(ErgoExperts, SequentialMLP):
     """Ergo experts on ``SequentialMLP`` (local backend, CPU tests)."""
 
-    def sharded_state_dict(
-        self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict | None = None
-    ) -> dict:
-        """``SequentialMLP``'s entries plus the expert norm, keyed as in ``ErgoGroupedExperts``."""
-        metadata = ensure_metadata_has_dp_cp_group(metadata)
-        sharded = super().sharded_state_dict(prefix, sharded_offsets, metadata)
-        norm = self.linear_fc2_norm.sharded_state_dict(
-            "linear_fc2_norm.", sharded_offsets, metadata
-        )
-        if metadata.get("singleton_local_shards", False):
-            replace_prefix_for_sharding(norm, "", f"{prefix}experts.")
-        else:
-            replace_prefix_for_sharding(
-                norm, "linear_fc2_norm.", f"{prefix}experts.linear_fc2_norm."
-            )
-        sharded.update({f"{prefix}{key}": value for key, value in norm.items()})
-        return sharded
-
-
 class ErgoGroupedExperts(ErgoExperts, TEGroupedMLP):
     """Ergo experts on ``TEGroupedMLP`` (Transformer Engine backend).
 
-    ``TEGroupedMLP.sharded_state_dict`` already covers the expert norm.
     """
 
 
@@ -471,29 +409,6 @@ class ErgoSharedExpertMLP(SharedExpertMLP):
     def forward(self, hidden_states: Tensor) -> Tensor:
         """Shared-expert MLP, then the FP32 RMSNorm rounded to the input dtype."""
         return self.post_norm(super().forward(hidden_states))
-
-    def sharded_state_dict(
-        self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict | None = None
-    ) -> dict:
-        """``SharedExpertMLP``'s entries, with ``post_norm`` sharded on this module's TP group."""
-        # FIXME: Drop this override once MLP.sharded_state_dict passes tp_group to its norm.
-        metadata = ensure_metadata_has_dp_cp_group(metadata)
-        sharded = super().sharded_state_dict(prefix, sharded_offsets, metadata)
-        norm_prefix = f"{prefix}post_norm."
-        for key in [key for key in sharded if key.startswith(norm_prefix)]:
-            del sharded[key]
-        sharded.update(
-            make_sharded_tensors_for_checkpoint(
-                self.post_norm.state_dict(prefix="", keep_vars=True),
-                norm_prefix,
-                {},
-                sharded_offsets,
-                tp_group=self.tp_group,
-                dp_cp_group=metadata["dp_cp_group"],
-            )
-        )
-        return sharded
-
 
 class ErgoRouter(TopKRouter):
     """``TopKRouter`` with an FP32 expert bias, frozen as in transformers at bias update rate 0.

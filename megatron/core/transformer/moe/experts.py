@@ -20,8 +20,6 @@ import torch.nn.functional as F
 from megatron.core import tensor_parallel
 from megatron.core._rank_utils import warn_single_rank
 from megatron.core.activations import situ_glu, squared_relu, tanh_soft_clamp
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict
-from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.enums import Fp4Recipe, Fp8Recipe
 from megatron.core.extensions.transformer_engine import (
     HAVE_TE,
@@ -43,12 +41,7 @@ from megatron.core.pipeline_parallel.fine_grained_activation_offload import (
     FineGrainedActivationOffloadingInterface as off_interface,
 )
 from megatron.core.quantization.utils import is_quantization_enabled
-from megatron.core.transformer.mlp import (
-    MLP,
-    MLPSubmodules,
-    TEActivationFunctionBuilder,
-    apply_swiglu_sharded_factory,
-)
+from megatron.core.transformer.mlp import MLP, MLPSubmodules, TEActivationFunctionBuilder
 from megatron.core.transformer.module import MegatronModule
 from megatron.core.transformer.moe.ep_invariant_combine import (
     EPInvariantCombineArgs,
@@ -69,10 +62,6 @@ from megatron.core.transformer.moe.token_dispatcher_inference import (
     NVLSAllGatherVDispatcher,
 )
 from megatron.core.transformer.transformer_config import TransformerConfig
-from megatron.core.transformer.utils import (
-    ensure_metadata_has_dp_cp_group,
-    sharded_state_dict_default,
-)
 from megatron.core.typed_torch import apply_module, not_none
 from megatron.core.utils import is_te_min_version
 
@@ -1337,50 +1326,6 @@ class TEGroupedMLP(MegatronModule):
 
         return output, output_bias
 
-    def sharded_state_dict(
-        self, prefix: str = '', sharded_offsets: tuple = (), metadata: Optional[dict] = None
-    ) -> ShardedStateDict:
-        """
-        Maps local expert to global experts.
-        The sharded state dict is interchangable with SequentialMLP's.
-        """
-        # Guard for cases metadata is not provided
-        metadata = ensure_metadata_has_dp_cp_group(metadata)
-        singleton_local_shards = (metadata or {}).get('singleton_local_shards', False)
-        sharded_state_dict = {}
-        for name, module in self._modules.items():
-            sub_sd = sharded_state_dict_default(
-                module, f'{name}.', sharded_offsets, metadata, tp_group=self.tp_group
-            )
-            if name == 'linear_fc1' and self.config.gated_linear_unit:
-                num_global_experts = self.ep_group.size() * self.num_local_experts
-                local_expert_indices_offset = self.ep_group.rank() * self.num_local_experts
-                ep_axis = len(sharded_offsets)
-                for i in range(self.num_local_experts):
-                    if singleton_local_shards:
-                        new_sharded_offsets = sharded_offsets
-                    else:
-                        new_sharded_offsets = (
-                            *sharded_offsets,
-                            (ep_axis, local_expert_indices_offset + i, num_global_experts),
-                        )
-                    for k in (f'{name}.weight{i}', f'{name}.bias{i}'):
-                        if k in sub_sd:
-                            sub_sd[k] = apply_swiglu_sharded_factory(
-                                sub_sd[k],
-                                new_sharded_offsets,
-                                singleton_local_shards,
-                                tp_group=self.tp_group,
-                                dp_group=metadata['dp_cp_group'],
-                            )
-            if singleton_local_shards:
-                replace_prefix_for_sharding(sub_sd, '', f'{prefix}experts.')
-            else:
-                # Add prefix here to match sequential's keys
-                replace_prefix_for_sharding(sub_sd, f'{name}.', f'{prefix}experts.{name}.')
-            sharded_state_dict.update({f"{prefix}{k}": v for k, v in sub_sd.items()})
-        return sharded_state_dict
-
     def backward_dw(self):
         """Performs backward pass for weight gradients in TEGroupedMLP.
 
@@ -2140,46 +2085,3 @@ class SequentialMLP(MegatronModule):
         """Backward pass for weight gradients in SequentialMLP."""
         for expert in self.local_experts:
             expert.backward_dw()
-
-    def sharded_state_dict(self, prefix='', sharded_offsets=(), metadata=None):
-        """Maps local expert to global experts."""
-        # Guard for cases metadata is not provided
-        metadata = ensure_metadata_has_dp_cp_group(metadata)
-
-        sharded_state_dict = {}
-        num_global_experts = self.ep_group.size() * self.num_local_experts
-        local_expert_indices_offset = self.ep_group.rank() * self.num_local_experts
-
-        singleton_local_shards = (metadata or {}).get('singleton_local_shards', False)
-
-        for expert_local_idx, expert in enumerate(self.local_experts):
-            expert_global_idx = local_expert_indices_offset + expert_local_idx
-            expert_state_dict_prefix = f'{prefix}local_experts.{expert_local_idx}.'
-            if singleton_local_shards:
-                expert_sharded_prefix = f'{prefix}experts.{expert_global_idx}.'
-                expert_sharded_offsets = sharded_offsets
-            else:
-                expert_sharded_prefix = f'{prefix}experts.'
-                expert_sharded_offsets = (
-                    *sharded_offsets,
-                    (len(sharded_offsets), expert_global_idx, num_global_experts),
-                )
-
-            expert_state_dict = expert.sharded_state_dict(
-                expert_state_dict_prefix, expert_sharded_offsets, metadata
-            )
-            # Remove expert layers indexing from sharded keys
-            replace_prefix_for_sharding(
-                expert_state_dict, expert_state_dict_prefix, expert_sharded_prefix
-            )
-            # Adjust replica ids - replication along DP modulo EP
-            for k, sh_ten in expert_state_dict.items():
-                replica_id = sh_ten.replica_id
-                assert (
-                    len(replica_id) == 3
-                ), f'Expected replica_id for {k} to be in (PP, TP, DP) format, got: {replica_id}'
-
-                sh_ten.replica_id = (*replica_id[:2], self.dp_group.rank())
-
-            sharded_state_dict.update(expert_state_dict)
-        return sharded_state_dict

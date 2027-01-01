@@ -24,7 +24,6 @@ from typing import Iterator, Sequence
 
 import torch
 
-from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.extensions.transformer_engine import TENorm
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols as LayerSymbols
@@ -52,7 +51,6 @@ from megatron.core.transformer.wide_residual import (
     DeferredWrite,
     WriteReadNorm,
     build_shortcut_residual_read,
-    load_residual_state,
 )
 from megatron.core.typed_torch import apply_module
 from megatron.core.utils import get_pg_size
@@ -229,11 +227,6 @@ class ShortcutMoEBlock(MegatronModule, LayerInterface):
                 compute_layer, moe_layer, self.fuses_residual_seams, shortcut_norm_spec
             )
             self.fused_shortcut_read = isinstance(self.shortcut_residual_read, WriteReadNorm)
-            if self.fused_shortcut_read:
-                self.sharded_state_dict_keys_map = {
-                    "shortcut_residual_read.norm.": "shortcut_pre_mlp_layernorm."
-                }
-                self.register_load_state_dict_pre_hook(load_residual_state)
             if (
                 self.shortcut_residual_read.residual_stream_hidden_size
                 != outer_read.residual_stream_hidden_size
@@ -286,14 +279,6 @@ class ShortcutMoEBlock(MegatronModule, LayerInterface):
                 "Shortcut MoE inference overlap at TP>1 requires InferenceGroupedMLP experts, "
                 "which issue no TP-group collectives"
             )
-
-    def sharded_state_dict(self, prefix="", sharded_offsets=(), metadata=None):
-        state = super().sharded_state_dict(prefix, sharded_offsets, metadata)
-        if self.fused_shortcut_read:
-            apply_prefix_mapping(
-                state, {prefix + k: prefix + v for k, v in self.sharded_state_dict_keys_map.items()}
-            )
-        return state
 
     def _read_shortcut_hidden(
         self,

@@ -43,8 +43,6 @@ def pretrain(
         raise TypeError("This entrypoint requires a GPTModelConfig or HybridModelConfig")
     if config.data.dataset is None:
         raise ValueError("Config-driven pretraining requires config.data.dataset")
-    if config.checkpoint.ckpt_format != "dcp":
-        raise ValueError("Config-only pretraining requires native DCP checkpoints")
     from megatron.training.forward_steps.vlm_step import forward_step as vlm_step
 
     step = forward_step_func

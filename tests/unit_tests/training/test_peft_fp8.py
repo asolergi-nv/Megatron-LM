@@ -18,9 +18,7 @@
 
 """Numerical coverage for public TE modules with externally owned LoRA weights."""
 
-from copy import deepcopy
 from inspect import signature
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -416,60 +414,5 @@ def test_fp8_adapter_te_checkpoint_restores_delayed_scales(use_reentrant):
         actual = run(True)
         for reference, result in zip(expected, actual):
             torch.testing.assert_close(result, reference, rtol=0, atol=0)
-    finally:
-        peft_utils.TEFP8GlobalStateManager.reset()
-
-
-@pytest.mark.parametrize("kind", ["experts", "fused"])
-def test_delayed_scaling_checkpoint_resumes_exactly(kind, monkeypatch):
-    """The next output and adapter update match uninterrupted delayed-FP8 training."""
-    te = pytest.importorskip("transformer_engine.pytorch")
-    # This test creates its own checkpoint in memory; trust only that payload.
-    monkeypatch.setenv("NVTE_ALLOW_UNSAFE_PICKLE_EXTRA_STATE", "1")
-    from megatron.training.checkpointing import apply_peft_adapter_filter_to_state_dict
-    from megatron.training.peft.utils import checkpoint_kwargs
-    from tests.unit_tests.training.test_peft_backends import make_fused_layer
-
-    groups = ProcessGroupCollection.use_mpu_process_groups()
-
-    def build():
-        return _adapter(False) if kind == "experts" else make_fused_layer(groups)
-
-    def step(model, inputs):
-        model.zero_grad(set_to_none=True)
-        with te.autocast(enabled=True, recipe=_recipe("delayed")):
-            output = model(inputs, [7, 0, 16]) if kind == "experts" else model(inputs)[0]
-        output.float().square().mean().backward()
-        torch.optim.SGD((p for p in model.parameters() if p.requires_grad), lr=0.01).step()
-        return output.detach().clone()
-
-    torch.manual_seed(713)
-    model = build()
-    initial_state = deepcopy(model.state_dict())
-    shape = (23, 32) if kind == "experts" else (32, 1, 64)
-    first, second = [
-        torch.randn(*shape, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-        for _ in range(2)
-    ]
-    try:
-        step(model, first)
-        config = SimpleNamespace(
-            model=SimpleNamespace(peft=True, transformer=SimpleNamespace(fp8="hybrid"))
-        )
-        select = checkpoint_kwargs(model, config)["adapter_key_filter"]
-        checkpoint = deepcopy(
-            apply_peft_adapter_filter_to_state_dict({"model": model.state_dict()}, select)["model"]
-        )
-        expected = step(model, second)
-        expected_parameters = {n: p.detach().clone() for n, p in model.named_parameters()}
-        peft_utils.TEFP8GlobalStateManager.reset()
-        resumed = build()
-        resumed.load_state_dict(initial_state)
-        loaded = resumed.load_state_dict(checkpoint, strict=False)
-        assert not loaded.unexpected_keys
-        actual = step(resumed, second.detach().clone().requires_grad_())
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        for name, parameter in resumed.named_parameters():
-            torch.testing.assert_close(parameter, expected_parameters[name], rtol=0, atol=0)
     finally:
         peft_utils.TEFP8GlobalStateManager.reset()

@@ -5,9 +5,9 @@
 # This source code is licensed under the Apache license found in the
 # LICENSE file in the root directory of this source tree.
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from inspect import signature
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Optional, Tuple, Union
 
 import torch
 from torch import Tensor
@@ -19,8 +19,6 @@ try:
 except ImportError:
     from megatron.core.telemetry.fallbacks import managed_span as _otel_managed_span
 
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict
-from megatron.core.dist_checkpointing.utils import apply_prefix_mapping
 from megatron.core.extensions.te_cuda_graphs import TECudaGraphMixin
 from megatron.core.inference.contexts import BaseInferenceContext
 from megatron.core.inference.utils import InferenceMode
@@ -64,10 +62,6 @@ class MambaLayerSubmodules:
     norm: LayerNormBuilder = IdentityOp
     mixer: Union[ModuleSpec, type] = IdentityOp
     mamba_bda: Union[ModuleSpec, type] = IdentityOp
-
-    # Mapping for sharded tensor keys to be applied in `sharded_state_dict` method
-    sharded_state_dict_keys_map: Dict[str, str] = field(default_factory=dict)
-
 
 class TECudaGraphMambaLayerMixin(TECudaGraphMixin):
     """Declare the Mamba scope and its TE graph input restrictions."""
@@ -438,29 +432,6 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
         of callables.
         """
         self.mixer.backward_dw()
-
-    def sharded_state_dict(
-        self, prefix: str = '', sharded_offsets: tuple = (), metadata: Optional[dict] = None
-    ) -> ShardedStateDict:
-        """
-        Generate a sharded state dictionary for the mamba layer.
-
-        Args:
-            prefix (str, optional): Prefix to be added to all keys in the state dict.
-            sharded_offsets (tuple, optional): Tuple of sharding offsets.
-            metadata (Optional[dict], optional): Additional metadata for sharding.
-
-        Returns:
-            ShardedStateDict: A dictionary containing the sharded state of the mamba layer.
-        """
-        sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
-        prefixed_map = {
-            f'{prefix}{k}': f'{prefix}{v}'
-            for k, v in self.submodules_config.sharded_state_dict_keys_map.items()
-        }
-        if prefixed_map:
-            apply_prefix_mapping(sharded_state_dict, prefixed_map)
-        return sharded_state_dict
 
     def _should_call_local_cudagraph(self, *args, **kwargs):
         """

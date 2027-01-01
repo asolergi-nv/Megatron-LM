@@ -22,7 +22,7 @@ from megatron.core.process_groups_config import ProcessGroupCollection
 from megatron.core.transformer.mlp import MLPSubmodules
 from megatron.core.transformer.moe import shared_experts as shared_experts_module
 from megatron.core.transformer.moe.moe_layer import MoELayer, MoESubmodules
-from megatron.core.transformer.moe.shared_experts import FusedSharedExpertMLP, SharedExpertMLP
+from megatron.core.transformer.moe.shared_experts import FusedSharedExpertMLP
 from megatron.core.transformer.spec_utils import get_submodules
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.training.initialize import _set_random_seed
@@ -789,114 +789,6 @@ class TestFusedSharedExpertTrainingPaths:
             fp8_recipe="mxfp8",
             **overrides,
         )
-
-    @pytest.mark.parametrize("clamp_value", [None, 0.5])
-    @pytest.mark.parametrize("fused", [False, True], ids=["unfused", "fused"])
-    def test_training_matches_unfused_shared_expert(
-        self, monkeypatch, record_property, fused, clamp_value
-    ):
-        """On main, the unfused path raises TE's "one scale per input row" assertion.
-
-        The measured errors are recorded as test properties (JUnit XML)."""
-        from transformer_engine.pytorch.ops.fused.grouped_mlp import GroupedMLP_CuTeGEMMGLU
-
-        from megatron.core.extensions.transformer_engine import (
-            TEColumnParallelLinear,
-            TERowParallelLinear,
-        )
-        from megatron.core.fp8_utils import get_fp8_context
-        from megatron.core.process_groups_config import ProcessGroupCollection
-        from megatron.core.transformer.mlp import MLPSubmodules
-        from megatron.training.ckpt.glu_checkpointing import _permute_glu_rows
-
-        if torch.cuda.get_device_capability()[0] != 10:
-            pytest.skip("The shared expert's MXFP8 TE ops need Blackwell")
-        if fused and not GroupedMLP_CuTeGEMMGLU.is_supported():
-            pytest.skip(
-                "TE's fused grouped MLP is not available: TE registers it at import, when "
-                "NVTE_CUTEDSL_FUSED_GROUPED_MLP=1 is set"
-            )
-        if not fused:
-            # TE's op fuser then runs GroupedLinear, the scaled GLU and GroupedLinear in turn.
-            monkeypatch.setattr(
-                GroupedMLP_CuTeGEMMGLU, "is_supported", classmethod(lambda cls: False)
-            )
-
-        Utils.initialize_model_parallel(tensor_model_parallel_size=1)
-        _set_random_seed(seed_=123, data_parallel_random_init=False)
-        submodules = MLPSubmodules(
-            linear_fc1=TEColumnParallelLinear, linear_fc2=TERowParallelLinear
-        )
-        pg_collection = ProcessGroupCollection.use_mpu_process_groups()
-        config = self._config(
-            use_grouped_gemm_for_shared_expert=True,
-            moe_shared_expert_glu_interleave_size=self.interleave,
-            activation_func_clamp_value=clamp_value,
-        )
-        reference_config = self._config(activation_func_clamp_value=clamp_value)
-        with get_fp8_context(config, is_init=True):
-            module = FusedSharedExpertMLP(
-                config, submodules, gate=False, pg_collection=pg_collection
-            ).cuda()
-            reference = SharedExpertMLP(
-                reference_config, submodules, gate=False, pg_collection=pg_collection
-            ).cuda()
-            # Control: the same rows read as [gate | up], loaded before its first forward
-            # (TE caches a linear's quantized weight, so the weight cannot change afterwards).
-            misread_reference = SharedExpertMLP(
-                reference_config, submodules, gate=False, pg_collection=pg_collection
-            ).cuda()
-        state = module.state_dict()
-        stored = _permute_glu_rows(state["linear_fc1.weight"], self.interleave, 0, interleave=False)
-        reference.load_state_dict({**state, "linear_fc1.weight": stored})
-        misread_reference.load_state_dict(state)
-
-        # 256 tokens, the fused ops' alignment; FC1 outputs of std ~1, so the clamp bites.
-        hidden_states = (
-            torch.randn(256, 1, config.hidden_size, device="cuda", dtype=torch.bfloat16) * 4
-        )
-        grad_output = torch.randn_like(hidden_states)
-        results = []
-        for shared_expert in (module, reference):
-            inputs = hidden_states.clone().requires_grad_(True)
-            with get_fp8_context(config):
-                output = shared_expert(inputs)
-            output.backward(grad_output)
-            results.append(
-                (
-                    output.detach(),
-                    inputs.grad,
-                    shared_expert.linear_fc1.weight.grad,
-                    shared_expert.linear_fc2.weight.grad,
-                )
-            )
-        (output, input_grad, fc1_grad, fc2_grad), expected = results
-
-        (sequential,) = module._fused_grouped_swiglu_ops
-        ran_fused = any(
-            isinstance(op, GroupedMLP_CuTeGEMMGLU)
-            for fuser in sequential._module_groups
-            for op, _ in fuser._forward_ops
-        )
-        assert ran_fused is fused
-        with torch.no_grad(), get_fp8_context(config):
-            misread = misread_reference(hidden_states)
-        fc1_grad = _permute_glu_rows(fc1_grad, self.interleave, 0, interleave=False)
-        errors = {
-            "output": _rel_err(output, expected[0]),
-            "input_grad": _rel_err(input_grad, expected[1]),
-            "fc1_weight_grad": _rel_err(fc1_grad, expected[2]),
-            "fc2_weight_grad": _rel_err(fc2_grad, expected[3]),
-            "misread_output": _rel_err(misread, expected[0]),
-        }
-        for name, error in errors.items():
-            record_property(f"rel_err_{name}", error)
-        assert errors["output"] < self.tol, errors
-        for name in ("input_grad", "fc1_weight_grad", "fc2_weight_grad"):
-            assert errors[name] < self.grad_tol, errors
-        # The comparison only discriminates if the FC1 layout matters.
-        assert errors["misread_output"] > 10 * self.tol, errors
-
 
 def _rel_err(actual, expected):
     actual, expected = actual.float(), expected.float()

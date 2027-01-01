@@ -4,11 +4,14 @@ import fnmatch
 import logging
 import math
 from dataclasses import dataclass, field
-from typing import Callable, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Callable, Optional, Tuple, Union
 
 import torch
 
 from ..utils import is_te_min_version
+
+if TYPE_CHECKING:
+    from ..distributed.distributed_data_parallel_config import DistributedDataParallelConfig
 
 logger = logging.getLogger(__name__)
 
@@ -530,8 +533,7 @@ class OptimizerConfig:
     ``padded`` keeps each tensor in one rank's shard. Gradients are reduce-scattered and
     parameters are gathered in equal-size shards. ``compact`` eliminates shard padding
     by all-reducing gradients and gathering each owner's whole tensors in uneven sizes.
-    The sibling DistributedOptimizer uses reduce-scatter in both cases. Both layouts
-    support the same ``torch_dist`` optimizer checkpoints."""
+    The sibling DistributedOptimizer uses reduce-scatter in both cases."""
 
     overlap_param_gather: bool = False
     """If true, overlap param all-gather with forward compute. 
@@ -829,7 +831,6 @@ class OptimizerConfig:
         *,
         ddp_config: "DistributedDataParallelConfig",
         use_torch_fsdp2: bool,
-        ckpt_format: str | None,
     ) -> None:
         """Check settings shared with DDP and checkpointing without modifying them."""
         if self.main_params_rounding == 'stochastic':
@@ -880,19 +881,6 @@ class OptimizerConfig:
             assert (
                 not use_torch_fsdp2
             ), "--use-torch-fsdp2 is not supported with MCore's distributed optimizer"
-
-        if self.overlap_param_gather_with_optimizer_step:
-            assert ckpt_format == "torch", (
-                '--overlap-param-gather-with-optimizer-step not supported with '
-                'distributed checkpointing yet'
-            )
-
-        if ckpt_format == "torch" and self.uses_layer_wise_distributed_optimizer():
-            raise ValueError(
-                "--ckpt-format torch does not save the state of the DistributedOptimizer that the "
-                "LayerWise layouts chain next to the layer-wise optimizer. Use "
-                "--ckpt-format torch_dist."
-            )
 
     def validate_model(
         self, *, moe_single_grouped_weight: bool, virtual_pipeline_model_parallel_size: int | None

@@ -348,9 +348,6 @@ class SchedulerConfig:
 class LoggerConfig:
     """Configuration settings for logging, including TensorBoard and WandB."""
 
-    dump_param_to_param_group_map: str | None = None
-    """Optional checkpoint path for dumping the parameter-to-optimizer-group mapping."""
-
     log_interval: int = 100
     """Report loss and timing interval."""
 
@@ -553,7 +550,7 @@ class LoggerConfig:
 
 
 @dataclass(kw_only=True)
-class CheckpointOptions:
+class CheckpointConfig:
     """The checkpoint options exposed by the Megatron training CLI."""
 
     save: str | None = None
@@ -601,12 +598,9 @@ class CheckpointOptions:
     non_persistent_local_ckpt_dir: str | None = None
     """Directory containing local non-persistent model checkpoints."""
 
-    non_persistent_local_ckpt_algo: Literal["fully_parallel", "atomic"] = "fully_parallel"
-    """Algorithm for local non-persistent checkpointing."""
-
     finetune: bool = False
     """Load model for finetuning. Do not load optimizer or rng state from checkpoint and set iteration to 0.
-    Assumed when loading a release checkpoint."""
+    """
 
     pretrained_checkpoint: str | None = None
     """Directory containing a pretrained model checkpoint for finetuning."""
@@ -616,9 +610,6 @@ class CheckpointOptions:
 
     exit_on_missing_checkpoint: bool = False
     """If 'load' is set, but checkpoint is not found (e.g., path typo), then exit instead of random initialization."""
-
-    ckpt_format: Literal["dcp"] = "dcp"
-    """Native, versioned PyTorch DCP checkpoint for dense Megatron training."""
 
     save_tokenizer_assets: bool = True
     """Save tokenizer files to checkpoint directory. When enabled, saves all tokenizer artifacts
@@ -636,286 +627,14 @@ class CheckpointOptions:
     replication_factor: int = 2
     """Number of machines storing the replica of a given rank's data."""
 
-
-@dataclass(kw_only=True)
-class CheckpointConfig(CheckpointOptions):
-    """Shared policy also used by local recovery and offline checkpoint tools.
-
-    Options specific to those callers are deliberately outside the training CLI.
-    """
-
-    save_retain_interval: int | None = None
-    """Number of iterations between retained checkpoints
-    (other checkpoints except the last checkpoint are automatically deleted).
-    """
-
-    most_recent_k: int | None = -1
-    """Number of latest checkpoint to be saved."""
-
-    load_main_params_from_ckpt: bool = False
-    """Load main parameters from checkpoint. When loading a model from a checkpoint without loading
-    the optimizer, the model parameters are updated but for fp16 optimizer with main parameters,
-    the main parameters need to also be updated.
-    """
-
-    non_persistent_global_ckpt_dir: str | None = None
-    """Directory containing global non-persistent model checkpoints."""
-
-    use_checkpoint_args: bool = False
-    """Override model-related command-line arguments with arguments from checkpoint"""
-
-    use_mp_args_from_checkpoint_args: bool = False
-    """Copy model parallelism command-line arguments from checkpoint"""
-
-    use_tokenizer_model_from_checkpoint_args: bool = True
-    """If set, do not use tokenizer model path from checkpoint"""
-
-    auto_detect_ckpt_format: bool = False
-    """Determine if the checkpoint format is in legacy or distributed format. If False,
-    expects distributed checkpoint iff args.ckpt_format != "torch". Might slow down 
-    loading a bit (double rank0 ckpt load).
-    """
-
-    ckpt_convert_format: Literal["torch", "torch_dist"] | None = None
-    """Checkpoint format for conversion."""
-
-    ckpt_convert_save: str | None = None
-    """Save directory for converted checkpoint."""
-
-    ckpt_convert_update_legacy_dist_opt_format: bool = False
-    """When loading a checkpoint, update the legacy format for the distributed optimizer,
-    which previously used a merged param/grad buffer and a different bucket mapping.
-    The legacy format was deprecated on Feb 13, 2024.
-    """
-
-    fully_parallel_save: bool = field(default=True, metadata={"argparse_meta": {"arg_names": ["--no-ckpt-fully-parallel-save"], "dest": "ckpt_fully_parallel_save"}})
-    """Disable applying full save parallelization across DP for distributed checkpoints.
-    Depending on ckpt format might decrease the number of files in the checkpoint.
-    Makes DistributedOptimizer checkpoint non-reshardable."""
-
-    async_save: bool = False
-    """Save checkpoints asynchronously. Distributed formats only (torch_dist, torch_dcp,
-    fsdp_dtensor; a legacy torch save cannot be asynchronous), and requires
-    ``use_persistent_ckpt_worker``."""
-
-    async_strategy: Literal["nvrx"] = "nvrx"
-    """Which async save strategy to use. Deprecated and will be removed."""
-
-    use_persistent_ckpt_worker: bool = False
-    """Use a persistent background worker for async checkpoint saves: a dedicated worker
-    thread/process that outlives each save. Required when ``async_save`` is set (an asynchronous
-    distributed save is rejected without it)."""
-
-    async_write_results_mp_mode: Literal["fork", "spawn", "forkserver"] = "fork"
-    """Multiprocessing start method of the async checkpoint write-results queue. Only applies
-    when using the persistent ckpt worker (``use_persistent_ckpt_worker``)."""
-
-    async_ckpt_cpu_priority: int = 10
-    """CPU nice value target (0-19, higher = lower priority) for the async checkpoint writer process.
-    If it exceeds 19, it will be set to 19. If the current nice value is greater than the target, it will be left unchanged.
-    Only applies when using persistent ckpt worker."""
-
-    async_ckpt_io_priority: Optional[int] = 3
-    """I/O scheduling class (0-3, 3=idle) for the async checkpoint writer process."""
-
-    async_ckpt_use_cpu_shm: bool = False
-    """Copy GPU tensors to CPU shared-memory in the training process before handing off to
-    the async checkpoint worker. Avoids CUDA IPC / NVLink fabric handles in the worker
-    subprocess. Useful on MNNVL systems where fabric resources are exhausted.
-    Only applies with the nvrx async strategy."""
-
-    fully_parallel_load: bool = field(default=False, metadata={"argparse_meta": {"arg_names": ["--ckpt-fully-parallel-load"], "dest": "ckpt_fully_parallel_load"}})
-    """Apply full load parallelization across DP for distributed checkpoints."""
-
-    ckpt_fully_parallel_load_exchange_algo: Literal["broadcast", "gather_rounds", "gather_object"] = "broadcast"
-    """Algorithm for fully parallel load of distributed checkpoints.
-    "broadcast"(default): Broadcast the checkpoint from rank 0 to all other ranks.
-    "gather_rounds": Gather the checkpoint from all ranks in rounds.
-    "gather_object": Gather the checkpoint from all ranks in a single operation.
-    """
-
-    ckpt_fully_parallel_load_per_rank_objects: bool = False
-    """Load ShardedObjects per-rank during fully parallel load of distributed checkpoints.
-    When True, every rank reads all of its own ShardedObjects (RNG states,
-    TE `_extra_state`, ...) directly from storage, which removes the WORLD-wide
-    `all_gather_object` that otherwise exchanges them. Objects are
-    content-addressable by `unique_key`, so the loaded values are identical.
-    When False (default), the legacy gather-based object exchange is used."""
-
-    ckpt_fully_parallel_save_process_group: Literal["dp", "ep_dp"] = "dp"
-    """Process group for fully parallel save of distributed checkpoints.
-    "dp"(default): Data parallel process group.
-    "ep_dp": Expert data parallel process group.
-    """
-
-    ckpt_fully_parallel_load_process_group: Literal["dp", "ep_dp"] = "dp"
-    """Process group for fully parallel load of distributed checkpoints.
-    "dp"(default): Data parallel process group.
-    "ep_dp": Expert data parallel process group.
-    """
-
-    ckpt_assume_constant_structure: bool = False
-    """Assume the checkpoint structure is constant across saves to enable optimizations."""
-
-    ckpt_pg_tensors_cache_path: Optional[str] = None
-    """Directory of the parallelization-group distribution cache for fully parallel
-    save/load of distributed checkpoints. When set, the expensive
-    ``all_gather_object`` in ``determine_main_replica_uniform_distribution`` is
-    replaced by a single per-group file read (the load and save distributions are
-    loaded from this directory). Only safe when the config and world size match the
-    run that created the cache (see ``--ckpt-pg-tensors-cache-create``); no
-    existence/validity checks are performed, for the lowest possible latency.
-    Default (None) preserves the original collective-based behaviour."""
-
-    ckpt_pg_tensors_cache_create: bool = False
-    """Create (rather than read) the parallelization-group distribution cache at
-    ``--ckpt-pg-tensors-cache-path``. Set this for a single run with a matching
-    config/world size: the collective runs as usual but both the save and load
-    distributions are derived from that single gather and written to disk, one
-    file per parallelization group. Subsequent runs set only
-    ``--ckpt-pg-tensors-cache-path`` (leave this False) to skip the collective.
-    Default: False."""
-
-    ckpt_load_validate_sharding_integrity: bool = True
-    """Whether to validate sharding access integrity when loading *and saving* a distributed
-    checkpoint. When True (default), each tensor shard is checked to be accessed exactly once as
-    main replica by some rank. Disabling skips this validation; on save this also skips the
-    world-wide determine_global_metadata all_gather_object (otherwise run on the first save of a
-    job)."""
-
-    strict_fsdp_dtensor_load: bool = True
-    """Whether to enforce strict loading for FSDP DTensor checkpoints. When False, allows partial loading."""
-
-    dist_ckpt_strictness: Literal[
-        "assume_ok_unexpected",
-        "log_unexpected",
-        "log_all",
-        "raise_unexpected",
-        "raise_all",
-        "return_unexpected",
-        "return_all",
-        "ignore_all",
-    ] = "assume_ok_unexpected"
-    """Determine handling of key mismatch during checkpoint load. Check StrictHandling docs for flags meaning.
-    NOTE: This flag controls only distributed checkpoint load from storage, not loading state dict into the model.
-    For fsdp_dtensor checkpoints it covers model weights a partial load cannot supply, and
-    assume_ok_unexpected raises like raise_unexpected there because a partial load never raises
-    on its own. Use ignore_all to opt out."""
-
-    dist_ckpt_save_pre_mcore_014: bool = False
-    """Revert checkpointing simplifications introduced in Megatron-Core v0.14.
-    This option affects only checkpoint saving format and will be removed soon
-    (checkpoint load format is determined based on checkpoint metadata)."""
-
-    dist_ckpt_optim_fully_reshardable: bool = False
-    """Make optimizer distributed checkpoint fully reshardable (TP/PP/EP/DP) as opposed to plain DP reshardability."""
-
-    distrib_optim_fully_reshardable_mem_efficient: bool = False
-    """During distributed optimizer checkpoint save and load tries to use as little memory as possible
-    by using Gloo (instead of NCCL) and only one rank for saving. Turn on only if experiencing host or device memory
-    issues. Has affect only with `dist_ckpt_optim_fully_reshardable` flag."""
-
-    verify_integrity: bool = False
-    """Whether to hash checkpointing files during save and validate their integrity during load."""
-
-    stream_ckpt_dequant: bool = False
-    """Inference-only load path for models with quantized params (--fp8-param-gather or
-    --fp4-param-gather). The distributed checkpoint load quantizes each destination param in place
-    from a per-tensor high-precision scratch, instead of dequantizing the entire state dict to high
-    precision before the load starts, which allocates a full high-precision replica of the model
-    and can OOM on large models. The loaded state dict then holds the quantized params themselves,
-    so it is weights-only: it requires --no-load-optim, refuses --finetune,
-    --load-main-params-from-ckpt and any optimizer. Supports the tensorwise, mxfp8, blockwise and
-    nvfp4 recipes (not delayed scaling) and, with --ckpt-fully-parallel-load, only the broadcast
-    exchange algorithm. Pass it explicitly on the inference command line."""
-
-    dist_ckpt_workers: int = 1
-    """Number of workers for distributed checkpointing. Only used for async save; a synchronous
-    torch_dist save always uses 1. If set to 1, the checkpointing is performed in a single
-    process. For torch_dist the number of checkpoint files is
-    ``saving ranks * dist_ckpt_workers``."""
-
-    override_ckpt_iteration: int | None = None
-    """Override the iteration stored in the loaded checkpoint. Also resets
-    consumed_train_samples accordingly so the data loader replays samples from that
-    iteration onward."""
-
-    ckpt_drop_redundant_extra_state: bool = False
-    """Drop TE `_extra_state` artifacts that carry no irreplaceable state (no FP8, or
-    block/current FP8 scaling) from the distributed checkpoint, keeping them local instead
-    of writing them. Only delayed-scaling `_extra_state` (amax history + scale) is ever
-    needed and it is always persisted regardless of this flag. By default (flag off) all
-    `_extra_state` are persisted, preserving the previous behavior. Older checkpoints load
-    unchanged either way."""
-
-    save_rng_state_per_dp_rank: bool = False
-    """Save distinct RNG states for data-parallel ranks whose runtime RNG streams can diverge."""
-
-    @property
-    def use_dist_ckpt(self) -> bool:
-        """Whether ``ckpt_format`` names a distributed checkpoint (everything but ``torch``).
-
-        Derived, never stored: ``update_use_dist_ckpt`` keeps the legacy ``args`` copy for the
-        readers that still take their checkpoint settings from the argument namespace.
-        """
-        return self.ckpt_format != "torch"
-
     def validate(self) -> None:
-        """Checks that need no other section. Raises only; it neither mutates nor warns.
-
-        Run by ``ConfigContainerBase.validate()`` for the training and the inference container
-        (every CLI entry point validates the container it builds before any service starts).
-        Megatron-Bridge's subclass runs it from its own ``finalize()``, after its Bridge-only
-        checks: this is the one set of checkpoint rules.
-        """
-        from megatron.training.utils import has_nvrx_checkpointing_async_support
-
-        assert self.async_strategy in ["nvrx"], \
-            f"async_strategy {self.async_strategy} is not supported. Available strategies: nvrx."
-
-        if self.ckpt_format == "dcp" and (self.save or self.load or self.pretrained_checkpoint):
-            if self.non_persistent_ckpt_type not in (None, "local"):
-                raise ValueError("Only local fault recovery can accompany native DCP checkpoints")
-            if self.non_persistent_save_interval and self.non_persistent_ckpt_type != "local":
-                raise ValueError("Non-persistent saves require --non-persistent-ckpt-type local")
-            if self.ckpt_step is not None and (self.ckpt_step < 0 or not self.load):
-                raise ValueError("--ckpt-step requires --load and a non-negative step")
-            if self.fully_parallel_load or self.dist_ckpt_optim_fully_reshardable:
-                raise ValueError("Native DCP uses Adam ownership for both save and load")
-            if self.async_save or self.use_persistent_ckpt_worker:
-                raise ValueError("Native DCP supports synchronous checkpoints only")
-            if self.use_checkpoint_args or self.ckpt_convert_format or self.auto_detect_ckpt_format:
-                raise ValueError("Native DCP requires an explicit launch recipe and versioned checkpoint")
-
-        assert self.async_write_results_mp_mode in ["fork", "spawn", "forkserver"], (
-            f"async_write_results_mp_mode {self.async_write_results_mp_mode!r} is not supported. "
-            "Available modes: fork, spawn, forkserver."
-        )
-
-        # An asynchronous distributed save needs the persistent checkpoint worker (a legacy torch
-        # save cannot be asynchronous at all: save_checkpoint rejects it). Megatron-Bridge makes
-        # the same requirement; Megatron-LM used to warn and fall back to a synchronous save.
-        if self.use_dist_ckpt and self.async_save:
-            assert self.use_persistent_ckpt_worker, (
-                "--async-save requires --use-persistent-ckpt-worker: an asynchronous distributed "
-                "save needs the persistent checkpoint worker."
-            )
-            if self.ckpt_format in ["torch_dcp", "fsdp_dtensor"]:
-                assert has_nvrx_checkpointing_async_support(), (
-                    "A compatible nvidia-resiliency-ext installation is required to enable "
-                    "async save with async_strategy='nvrx'."
-                )
-
-        if self.verify_integrity:
-            assert self.ckpt_format == "torch_dist", \
-                f"`verify_integrity` is only supported with torch_dist checkpoint format."
-
-        if self.ckpt_convert_format is not None:
-            assert self.ckpt_convert_save is not None
-            assert self.load is not None
-
-        assert self.non_persistent_ckpt_type in ['global', 'local', None], \
-            'Currently only global and local checkpoints are supported'
+        """Validate save cadence and local recovery independently of model ownership."""
+        if self.ckpt_step is not None and (self.ckpt_step < 0 or not self.load):
+            raise ValueError("--ckpt-step requires --load and a non-negative step")
+        if self.non_persistent_ckpt_type not in (None, "local"):
+            raise ValueError("Only local non-persistent recovery is supported")
+        if self.non_persistent_save_interval and self.non_persistent_ckpt_type != "local":
+            raise ValueError("Non-persistent saves require --non-persistent-ckpt-type local")
         if self.non_persistent_ckpt_type == 'local':
             assert self.non_persistent_local_ckpt_dir is not None, \
                 "Tried to use local checkpointing without specifying --local-ckpt-dir!"
@@ -932,64 +651,6 @@ class CheckpointConfig(CheckpointOptions):
         if self.save_interval is not None:
             assert self.save_interval >= 0, \
                 "save_interval must be non-negative (None or 0 disables the periodic saves)"
-        if self.save_retain_interval is not None:
-            assert self.save_interval, "save_retain_interval requires a positive save_interval"
-            assert self.save_retain_interval > 0, "save_retain_interval must be positive"
-            assert self.save_retain_interval % self.save_interval == 0, \
-                "save_retain_interval must be divisible by save_interval"
-            assert self.most_recent_k in (None, -1), \
-                "save_retain_interval and most_recent_k cannot be enabled together"
-
-        # The PG-distribution cache stores one file per parallelization group, keyed by that
-        # group's ordered global ranks, and each file holds both the save and the load
-        # distribution derived from one gather over that group. A single create run (even one
-        # that only loads) therefore covers later saves only when save and load use the same
-        # group; otherwise a read run finds no cache file for the other side's group.
-        if self.ckpt_pg_tensors_cache_path is not None:
-            assert (
-                self.ckpt_fully_parallel_save_process_group
-                == self.ckpt_fully_parallel_load_process_group
-            ), (
-                "--ckpt-pg-tensors-cache-path requires --ckpt-fully-parallel-save-process-group and "
-                "--ckpt-fully-parallel-load-process-group to be identical, but got "
-                f"save='{self.ckpt_fully_parallel_save_process_group}' and "
-                f"load='{self.ckpt_fully_parallel_load_process_group}'. The cache is keyed by the "
-                "parallelization group, so with mixed groups a run that creates the cache for one "
-                "side leaves the other side without a cache file."
-            )
-
-        if self.load_main_params_from_ckpt:
-            assert not self.load_optim, (
-                'load_main_params_from_ckpt must be used with load_optim=False '
-                '(--load-main-params-from-ckpt with --no-load-optim).'
-            )
-
-        if self.stream_ckpt_dequant:
-            # Inference-only load path: the loaded state dict holds the re-quantized params
-            # themselves, so nothing that consumes the loaded values in high precision (optimizer
-            # main params) may run. `load_checkpoint` additionally refuses any optimizer. The
-            # precision-recipe rule stays in validate_args until the recipe is config-owned.
-            assert not self.load_optim and not self.finetune, (
-                '--stream-ckpt-dequant is an inference-only load path: it requires --no-load-optim '
-                'and cannot be used with --finetune.'
-            )
-            assert not self.load_main_params_from_ckpt, (
-                '--stream-ckpt-dequant cannot be used with --load-main-params-from-ckpt: the main '
-                'params would be initialized from the re-quantized params instead of the '
-                'high-precision checkpoint values.'
-            )
-            assert (
-                not self.fully_parallel_load
-                or self.ckpt_fully_parallel_load_exchange_algo == 'broadcast'
-            ), (
-                '--stream-ckpt-dequant supports --ckpt-fully-parallel-load only with '
-                '--ckpt-fully-parallel-load-exchange-algo broadcast.'
-            )
-
-        if self.override_ckpt_iteration is not None:
-            assert not self.finetune, \
-                "Cannot override checkpoint iteration together with finetune flag."
-
         if self.replication_jump and not self.replication:
             raise AssertionError(
                 "--replication-jump was specified without --replication; pass --replication or "

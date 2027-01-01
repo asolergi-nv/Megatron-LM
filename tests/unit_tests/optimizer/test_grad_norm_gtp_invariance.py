@@ -73,10 +73,6 @@ class _ParametersOnlyOptimizer(MegatronOptimizer):
     def step(self):
         return True, None, None
 
-    def sharded_state_dict(self, model_sharded_state_dict, is_loading=False, metadata=None):
-        return {}
-
-
 def _logical_layer_grads(layer_index):
     """Full weight and bias gradients of one logical layer, identical on every rank."""
     generator = torch.Generator().manual_seed(GRADIENT_SEED + layer_index)

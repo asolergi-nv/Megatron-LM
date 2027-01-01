@@ -34,7 +34,6 @@ try:
         gtp_replica_rank,
         initialize_graph_wgrad_rings,
         is_gtp_param,
-        make_sharded_tensors_for_checkpoint_with_gtp_remat,
         move_gtp_weights_to_symm_pool,
         register_prefetch_chain,
         wait_async_comms,
@@ -76,25 +75,6 @@ def is_gtp_empty_local_shard(param) -> bool:
     return placement is not None and not placement.has_local_shard
 
 
-def apply_gtp_checkpoint_offsets(
-    param, new_offsets: list, *, tp_axis: int, tp_rank: int, tp_size: int, prepend_axis_num: int
-) -> None:
-    """Apply ``param``'s GTP placement sharding offsets to checkpoint ``new_offsets``."""
-    placement = getattr(param, "gtp_placement", None)
-    if placement is None:
-        from megatron.core.tensor_parallel.gtp_placements import _ROW_SHARD_PLACEMENT
-
-        placement = _ROW_SHARD_PLACEMENT
-    placement.apply_checkpoint_offsets(
-        param,
-        new_offsets,
-        tp_axis=tp_axis,
-        tp_rank=tp_rank,
-        tp_size=tp_size,
-        prepend_axis_num=prepend_axis_num,
-    )
-
-
 __all__ = [
     "HAVE_GTP",
     "deregister_and_clear_gtp_symm_pools",
@@ -102,7 +82,7 @@ __all__ = [
     "GTP_CONFIG",
     "GTPChain",
     "GTPEmbeddingWeight",
-    "apply_gtp_checkpoint_offsets",
+
     "attach_gtp_to_presharded_module",
     "classify_gtp_remat_chains",
     "configure_gtp_remat_from_recipe",
@@ -120,7 +100,7 @@ __all__ = [
     "is_gtp_param",
     "is_gtp_row_sharded",
     "initialize_graph_wgrad_rings",
-    "make_sharded_tensors_for_checkpoint_with_gtp_remat",
+
     "move_gtp_weights_to_symm_pool",
     "register_prefetch_chain",
     "preserve_gtp_prefetch_state",

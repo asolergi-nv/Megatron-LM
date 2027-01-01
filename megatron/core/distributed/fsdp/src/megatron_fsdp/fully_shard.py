@@ -20,12 +20,10 @@ from typing import Callable, Optional, Sequence, Type
 import torch
 from torch.distributed import DeviceMesh
 from torch.distributed.device_mesh import init_device_mesh
-from torch.distributed.tensor import DTensor
 
 from .distributed_data_parallel_config import VALID_SHARDING_STRATEGIES
 from .megatron_fsdp import MegatronFSDP
 from .mixed_precision import MixedPrecisionPolicy
-from .uneven_dtensor import preprocess_state_dict_for_uneven_dtensor
 from .utils import FSDPDistributedIndex, create_updated_function_signature
 
 try:
@@ -94,7 +92,6 @@ def fully_shard_model(
     overlap_grad_reduce: bool = True,
     overlap_param_gather: bool = True,
     sync_model_each_microbatch: bool = True,
-    preproc_state_dict_for_dcp_ckpt: bool = True,
     report_nan_in_param_grad: bool = False,
     average_in_collective: bool = False,
     disable_bucketing: bool = False,
@@ -231,11 +228,6 @@ def fully_shard_model(
             such as gradient accumulation. Defaults to True, can be modified before the model
             forward / backward pass via MegatronFSDP.set_model_auto_sync(bool) or controlled
             with the (no_)sync context managers or microbatch_count and is_last_microbatch.
-
-        preproc_state_dict_for_dcp_ckpt (bool):
-            Whether to preprocess the unevenly-sharded state dict for DCP checkpointing,
-            for both the model and the optimizer.
-            Defaults to True.
 
         report_nan_in_param_grad (bool):
             Whether to precisely check for NaN values in gradients for every weight. Can
@@ -471,32 +463,13 @@ def fully_shard_model(
     )
 
     # Register a state dict post-hook to add Torch DCP metadata for writing checkpoints.
-    if preproc_state_dict_for_dcp_ckpt and zero_dp_strategy != "no_shard":
-
-        def remove_te_extra_state(state_dict):
-            # Megatron-FSDP does not support FP8 extra state checkpointing in TE.
-            extra_state_keys = [k for k in state_dict.keys() if k.endswith("_extra_state")]
-            for key in extra_state_keys:
-                state_dict.pop(key)
-
-        def preprocess_dcp_and_te_extra_state(state_dict):
-            # Preprocess the state dict for uneven DTensor checkpointing.
-            remove_te_extra_state(state_dict)
-            return preprocess_state_dict_for_uneven_dtensor(state_dict)
-
-        model._register_state_dict_hook(
-            lambda module, state_dict, prefix, local_metadata: preprocess_dcp_and_te_extra_state(
-                state_dict
-            )
-        )
-
     # Return the wrapped Megatron-FSDP model.
     return model
 
 
 @experimental_api
 def fully_shard_optimizer(
-    optimizer: torch.optim.Optimizer, preproc_state_dict_for_dcp_ckpt: bool = True
+    optimizer: torch.optim.Optimizer
 ) -> torch.optim.Optimizer:
     """
     Fully shard the optimizer for Megatron-FSDP. This is an in-place operation on the optimizer
@@ -517,9 +490,6 @@ def fully_shard_optimizer(
         optimizer (torch.optim.Optimizer):
             (Distributed) optimizer for training the model, which is extended to automatically
             execute necessary Megatron-FSDP operations during the training loop.
-
-        preproc_state_dict_for_dcp_ckpt (bool):
-            Whether to preprocess the state dict for DCP checkpointing. Defaults to True.
 
     Returns:
         optimizer (torch.optim.Optimizer): The in-place modified optimizer for Megatron-FSDP.
@@ -655,91 +625,6 @@ def fully_shard_optimizer(
     )
     optimizer.zero_grad = types.MethodType(megatron_fsdp_optimizer_zero_grad, optimizer)
 
-    if preproc_state_dict_for_dcp_ckpt:
-
-        def dict_nested_shallow_copy(d: dict):
-            """Create a nested shallow copy of a dict. Same values, different pointers."""
-            if not isinstance(d, dict):
-                return d
-            return {
-                k: dict_nested_shallow_copy(v) if isinstance(v, dict) else v for k, v in d.items()
-            }
-
-        def preprocess_optimizer_state_dict_for_uneven_dtensor(optimizer, state_dict):
-            """
-            Hook that mocks the global optimizer state for unevenly-distributed
-            DTensors, as the optimizer state is only initialized for non-empty
-            parameters, and preprocesses the optimizer `state_dict` DTensors
-            in-place for Torch DCP.
-            """
-            # Retrieve a template optimizer state.
-            optim_state_template = next(iter(optimizer.state.values())) if optimizer.state else {}
-            # All-gather the optimizer state keys as this rank could have empty state.
-            optim_state_dtensor_keys = [None] * torch.distributed.get_world_size()
-            torch.distributed.all_gather_object(
-                optim_state_dtensor_keys,
-                [
-                    # Only track keys associated with DTensors for DCP.
-                    key
-                    for key, val in optim_state_template.items()
-                    if isinstance(val, DTensor)
-                ],
-            )
-            optim_state_dtensor_keys = list(
-                set([key for state in optim_state_dtensor_keys for key in state])
-            )
-
-            # NOTE(@cspades): Re-construct the Megatron-FSDP distributed parameter
-            # to index mapping as implemented in torch.optim.Optimizer.state_dict():
-            # https://github.com/pytorch/pytorch/blob/main/torch/optim/optimizer.py
-            # Simply put, the index maps to the very first appearance of id(param)
-            # looping through all parameters in all groups with memory address
-            # equivalent to the distributed parameter managed by Megatron-FSDP.
-            param_state_idx = {}
-            idx = 0
-            # For all empty parameters, mock empty DTensors for all empty parameters
-            # of Megatron-FSDP's unevenly-distributed optimizer state into a shallow
-            # copy of the state dictionary to synchronize and pre-process a global
-            # variant of the optimizer state in preparation for Torch DCP. This allows
-            # us to sync the non-empty DTensor shard metadata across sharding groups
-            # while excluding empty DTensor shards from the optimizer checkpoint.
-            optim_state_extended = dict_nested_shallow_copy(state_dict)
-            for param_group in optimizer.param_groups:
-                for param in param_group["params"]:
-                    # Update the parameter state index.
-                    # For shared params, use same index.
-                    if id(param) not in param_state_idx:
-                        # New parameter, assign an index.
-                        param_state_idx[id(param)] = idx
-                        idx += 1
-                    if param in optimizer.state or not isinstance(param, DTensor):
-                        # Only mock optimizer state for parameters that are missing state.
-                        # No need to mock for non-DTensor params. Not relevant to DCP.
-                        continue
-                    for key in optim_state_dtensor_keys:
-                        # Construct a mock DTensor state for the empty DTensor parameter.
-                        param_idx = param_state_idx[id(param)]
-                        optim_state_extended["state"].setdefault(param_idx, {})[key] = (
-                            DTensor.from_local(
-                                local_tensor=torch.empty(0, dtype=param.dtype, device=param.device),
-                                device_mesh=param.device_mesh,
-                                placements=param.placements,
-                                shape=param.shape,
-                                stride=param.stride(),
-                            )
-                        )
-
-            # Synchronize and preprocess DTensor metadata for Torch DCP.
-            preprocess_state_dict_for_uneven_dtensor(optim_state_extended)
-
-        # Attach the optimizer state_dict() post-hook to prepare DTensors for Torch DCP.
-        # args = (optimizer, state_dict)
-        optimizer.register_state_dict_post_hook(
-            lambda *args, **kwargs: preprocess_optimizer_state_dict_for_uneven_dtensor(
-                args[0], args[1]
-            )
-        )
-
     # Return the in-place modified optimizer.
     return optimizer
 
@@ -767,7 +652,6 @@ def fully_shard(
     overlap_grad_reduce: bool = True,
     overlap_param_gather: bool = True,
     sync_model_each_microbatch: bool = True,
-    preproc_state_dict_for_dcp_ckpt: bool = True,
     report_nan_in_param_grad: bool = False,
     average_in_collective: bool = False,
     disable_bucketing: bool = False,
@@ -823,7 +707,6 @@ def fully_shard(
         overlap_param_gather=overlap_param_gather,
         hfsdp_param_gather_overlap=hfsdp_param_gather_overlap,
         sync_model_each_microbatch=sync_model_each_microbatch,
-        preproc_state_dict_for_dcp_ckpt=preproc_state_dict_for_dcp_ckpt,
         report_nan_in_param_grad=report_nan_in_param_grad,
         average_in_collective=average_in_collective,
         disable_bucketing=disable_bucketing,
@@ -846,7 +729,7 @@ def fully_shard(
     optimizer.state.clear()
     optimizer.add_param_group({"params": model.parameters()})
     fully_shard_optimizer(
-        optimizer, preproc_state_dict_for_dcp_ckpt=preproc_state_dict_for_dcp_ckpt
+        optimizer
     )
 
     # Return model and optimizer.

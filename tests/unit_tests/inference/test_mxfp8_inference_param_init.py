@@ -84,11 +84,10 @@ def test_get_model_for_inference_builds_rowwise_only_mxfp8_params(monkeypatch, r
         args.padded_vocab_size = 1024
         args.load = "unused-test-checkpoint"
         run_config.checkpoint.load = args.load
-        args.inference_ckpt_non_strict = False
         pg = ProcessGroupCollection.use_mpu_process_groups()
         model_parallel_cuda_manual_seed(123)
         monkeypatch.setattr(utils, "get_args", lambda: args)
-        monkeypatch.setattr(utils, "load_checkpoint", Mock())
+        monkeypatch.setattr(utils, "load_weights", Mock())
         run_config.tokenizer = tokenizer_config_from_args(args)
 
         # Record the TE parameter storage before it is converted to MCore MXFP8.

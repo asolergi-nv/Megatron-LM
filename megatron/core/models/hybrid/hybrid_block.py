@@ -15,8 +15,6 @@ from torch import Tensor, nn
 
 from megatron.core.context_parallel import CPLayout, THDCPLayoutPlan
 from megatron.core.context_parallel.module import attach_cp_layout_views, get_cp_boundary_layout
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict
-from megatron.core.dist_checkpointing.utils import replace_prefix_for_sharding
 from megatron.core.enums import Fp8Recipe
 from megatron.core.extensions.transformer_engine import TENorm
 from megatron.core.inference.contexts import BaseInferenceContext
@@ -63,11 +61,6 @@ from megatron.core.transformer.residual_recompute import (
     finalize_recompute_block,
 )
 from megatron.core.transformer.spec_utils import ModuleSpec, build_module
-from megatron.core.transformer.utils import (
-    ensure_metadata_has_dp_cp_group,
-    make_sharded_tensors_for_checkpoint,
-    sharded_state_dict_default,
-)
 from megatron.core.transformer.wide_residual import (
     build_wide_residual_readout,
     expand_wide_residual_stream,
@@ -945,87 +938,6 @@ class HybridStack(MegatronModule, LayerInterface):
         if mhc_multistream is not None:
             return hidden_states, mhc_multistream
         return hidden_states
-
-    def sharded_state_dict(
-        self,
-        prefix: str = '',
-        sharded_offsets: Optional[tuple] = None,
-        metadata: Optional[dict] = None,
-    ) -> ShardedStateDict:
-        """
-        Returns a sharded state dictionary for the current object.
-
-        This function constructs a sharded state dictionary by iterating over the layers
-        in the current object, computing the sharded state dictionary for each layer,
-        and combining the results into a single dictionary.
-
-        Parameters:
-            prefix (str): The prefix to use for the state dictionary keys.
-            sharded_offsets (tuple): The sharded offsets to use for the state dictionary.
-            metadata (dict): Additional metadata to use when computing the sharded state dictionary.
-
-        Returns:
-            dict: The sharded state dictionary for the current object.
-        """
-
-        sharded_offsets = sharded_offsets or ()
-        sharded_state_dict = {}
-        layer_prefix = f'{prefix}layers.'
-
-        if self._has_custom_layers:
-            metadata = dict(metadata or {})
-            if metadata.get("dp_cp_group") is None:
-                metadata["dp_cp_group"] = getattr(self.pg_collection, "dp_cp", None)
-            if metadata["dp_cp_group"] is None:
-                raise ValueError("Custom layer checkpoints require pg_collection.dp_cp.")
-
-        for local_layer_idx, layer in enumerate(self.layers):
-
-            global_layer_offset = layer.layer_number - 1  # self.layer_number starts at 1
-            state_dict_prefix = (
-                f'{layer_prefix}{local_layer_idx}.'  # module list index in HybridStack
-            )
-
-            sharded_prefix = f'{layer_prefix}{global_layer_offset}.'
-            sharded_pp_offset = []
-
-            layer_sharded_state_dict = layer.sharded_state_dict(
-                state_dict_prefix, sharded_pp_offset, metadata
-            )
-
-            replace_prefix_for_sharding(layer_sharded_state_dict, state_dict_prefix, sharded_prefix)
-
-            sharded_state_dict.update(layer_sharded_state_dict)
-
-        # Add modules other than self.layers
-        for name, module in self.named_children():
-            if not module is self.layers:
-                sharded_state_dict.update(
-                    sharded_state_dict_default(
-                        module,
-                        f'{prefix}{name}.',
-                        sharded_offsets,
-                        metadata,
-                        tp_group=self.tp_group,
-                    )
-                )
-
-        local_state_dict: dict = {}
-        self._save_to_state_dict(local_state_dict, '', keep_vars=True)
-        if local_state_dict:
-            metadata = ensure_metadata_has_dp_cp_group(metadata)
-            sharded_state_dict.update(
-                make_sharded_tensors_for_checkpoint(
-                    local_state_dict,
-                    prefix,
-                    sharded_offsets=sharded_offsets,
-                    tp_group=self.tp_group,
-                    dp_cp_group=metadata['dp_cp_group'],
-                )
-            )
-
-        return sharded_state_dict
-
 
 # Backward-compatible aliases
 MambaStackSubmodules = HybridStackSubmodules

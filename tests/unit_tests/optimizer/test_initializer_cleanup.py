@@ -98,8 +98,6 @@ def test_factory_clears_initializers_after_all_master_weights(monkeypatch, path)
                 'mp_group',
                 'expt_tp_pp_group',
                 'expt_tp_pp_with_egtp_remat_group',
-                'intra_dp_cp_group_gloo',
-                'intra_expt_dp_group_gloo',
                 'intra_dist_opt_group',
             )
         ),
@@ -178,7 +176,7 @@ def test_layer_wise_muon_clears_non_owned_initializers(expert):
         )
 
         optimizer = get_megatron_optimizer(
-            config, [model], pg_collection=pg_collection, use_gloo_process_groups=False
+            config, [model], pg_collection=pg_collection
         )
 
         owned = [

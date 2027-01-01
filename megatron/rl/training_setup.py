@@ -6,7 +6,6 @@ from typing import Any, Optional
 
 from megatron.core import mpu
 from megatron.core._rank_utils import safe_get_world_size
-from megatron.core.distributed import TorchFullyShardedDataParallelConfig
 from megatron.core.inference.shards import build_inference_pg_collection
 from megatron.core.inference.shards_spec import spec_declares_disaggregation
 from megatron.core.num_microbatches_calculator import (
@@ -19,7 +18,7 @@ from megatron.core.utils import get_model_config, log_single_rank
 from megatron.rl.inference.disagg import build_disagg_inference_model
 from megatron.rl.rl_utils import inference_model_alloc_context
 from megatron.training.callbacks import Callback, CallbackContext
-from megatron.training.checkpointing import load_checkpoint
+from megatron.training.checkpointing import load_weights
 from megatron.training.global_vars import get_args, get_run_config, get_train_state
 from megatron.training.training import get_model
 from megatron.training.utils import print_rank_0
@@ -125,38 +124,14 @@ def load_reference_state_dict(
         return {k: (v.cpu() if v is not None else v) for k, v in model[0].state_dict().items()}
 
     print_rank_0("> Loading pretrained checkpoint for reference weights in RL training...")
-    skip_load_to_model_and_opt = (
-        HAVE_FSDP2 and isinstance(cfg.ddp, TorchFullyShardedDataParallelConfig) and cfg.checkpoint.ckpt_format == "torch_dist"
-    )
-    # The reference weights come from --pretrained-checkpoint, weights-only: the load directory
-    # is cleared so the pretrained fallback applies, for this load only (the run's checkpoint
-    # policy and the arguments are not written).
-    load_checkpoint(
-        model,
-        None,  # Don't load optimizer state
-        None,  # Don't load scheduler state
-        checkpointing_context=checkpointing_context,
-        restore_training_state=True,
-        skip_load_to_model_and_opt=skip_load_to_model_and_opt,
-        load_dir=None,
-        finetune=True,
-        load_optim=False,
-    )
+    load_weights(model, cfg.checkpoint.pretrained_checkpoint)
     ref_state_dict = {
         k: (v.cpu() if v is not None else v) for k, v in model[0].state_dict().items()
     }
 
     # Reload RL training checkpoint weights with the run's policy, without the optimizer.
     print_rank_0("> Reloading RL training checkpoint...")
-    load_checkpoint(
-        model,
-        None,
-        None,
-        checkpointing_context=checkpointing_context,
-        restore_training_state=True,
-        skip_load_to_model_and_opt=skip_load_to_model_and_opt,
-        load_optim=False,
-    )
+    load_weights(model, cfg.checkpoint.load, step=cfg.checkpoint.ckpt_step)
     update_num_microbatches(consumed_samples=get_train_state().consumed_train_samples, verbose=True)
     return ref_state_dict
 

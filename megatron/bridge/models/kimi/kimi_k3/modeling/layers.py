@@ -30,7 +30,6 @@ from fla.modules import FusedRMSNormGated, ShortConvolution
 from torch import nn
 
 from megatron.bridge.models.kimi.kimi_k3.modeling.ops import KimiRMSNorm, kda
-from megatron.core.dist_checkpointing.mapping import ShardedStateDict
 from megatron.core.extensions.transformer_engine import (
     TEColumnParallelLinear,
     TEDotProductAttention,
@@ -51,10 +50,6 @@ from megatron.core.tensor_parallel.random import get_cuda_rng_tracker
 from megatron.core.transformer.enums import AttnMaskType
 from megatron.core.transformer.module import MegatronModule, mark_keep_in_fp32
 from megatron.core.transformer.moe.moe_layer import MoELayer
-from megatron.core.transformer.utils import (
-    ensure_metadata_has_dp_cp_group,
-    make_sharded_tensors_for_checkpoint,
-)
 
 
 def _mark_tp_replicated(module: nn.Module, *, reduction: str = "average") -> None:
@@ -85,21 +80,6 @@ class KimiK3ShortConvolution(ShortConvolution):
         mark_keep_in_fp32(self.weight)
         self._keep_in_float32_parameter_names = ("weight",)
         set_tensor_model_parallel_attributes(self.weight, True, 0, 1)
-
-    def sharded_state_dict(
-        self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict | None = None
-    ) -> ShardedStateDict:
-        """Return the TP-sharded convolution state."""
-        metadata = ensure_metadata_has_dp_cp_group(metadata)
-        return make_sharded_tensors_for_checkpoint(
-            self.state_dict(prefix="", keep_vars=True),
-            prefix,
-            {"weight": 0},
-            sharded_offsets,
-            tp_group=self.tp_group,
-            dp_cp_group=metadata["dp_cp_group"],
-        )
-
 
 class KimiK3Attention(MegatronModule):
     """Select KDA or Kimi's no-RoPE MLA according to the global layer number."""
@@ -339,27 +319,6 @@ class KimiK3Attention(MegatronModule):
             cp_comm_type=self.cp_comm_type,
             pg_collection=self.pg_collection,
         )
-
-    def sharded_state_dict(
-        self, prefix: str = "", sharded_offsets: tuple = (), metadata: dict | None = None
-    ) -> ShardedStateDict:
-        """Return attention state with explicit KDA TP sharding."""
-        sharded_state_dict = super().sharded_state_dict(prefix, sharded_offsets, metadata)
-        if not self.is_kda:
-            return sharded_state_dict
-
-        metadata = ensure_metadata_has_dp_cp_group(metadata)
-        sharded_state_dict.update(
-            make_sharded_tensors_for_checkpoint(
-                {"A_log": self.A_log, "dt_bias": self.dt_bias},
-                prefix,
-                {"A_log": 0, "dt_bias": 0},
-                sharded_offsets,
-                tp_group=self.tp_group,
-                dp_cp_group=metadata["dp_cp_group"],
-            )
-        )
-        return sharded_state_dict
 
     def _forward_kda(
         self, hidden_states: torch.Tensor, packed_seq_params: PackedSeqParams | None

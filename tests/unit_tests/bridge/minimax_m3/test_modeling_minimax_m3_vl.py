@@ -29,7 +29,6 @@ from megatron.bridge.models.minimax.minimax_m3.modeling.model import (
     MiniMaxM3VLModel,
     _apply_vision_rope,
 )
-from tests.unit_tests.test_utilities import Utils
 
 _MODEL_MODULE = "megatron.bridge.models.minimax.minimax_m3.modeling.model"
 
@@ -111,87 +110,6 @@ def test_wrapper_requires_a_language_model_factory():
 
     with pytest.raises(ValueError, match="build_language_model"):
         MiniMaxM3VLModel(config, pre_process=False)
-
-
-def _save_and_load_lightning_indexers(make_model, checkpoint_dir, device):
-    from megatron.core.dist_checkpointing import load, save
-
-    source = make_model().to(device)
-    with torch.no_grad():
-        for parameter_idx, parameter in enumerate(source.lightning_indexers.parameters()):
-            values = torch.arange(parameter.numel(), dtype=torch.float32).reshape(parameter.shape)
-            parameter.copy_(values.add(parameter_idx).to(parameter.dtype))
-    expected_state = {name: tensor.clone() for name, tensor in source.state_dict().items()}
-    save(source.sharded_state_dict(), checkpoint_dir, async_sharded_save=False)
-
-    destination = make_model().to(device)
-    loaded_state = load(destination.sharded_state_dict(), checkpoint_dir)
-    load_result = destination.load_state_dict(loaded_state, strict=True)
-    return load_result, expected_state, destination.state_dict()
-
-
-def test_lightning_indexer_distributed_checkpoint_round_trip(tmp_path, tmp_path_dist_ckpt):
-    from megatron.core import parallel_state
-    from tests.unit_tests.dist_checkpointing import TempNamedDir
-
-    class LocalLayer(torch.nn.Module):
-        def __init__(self, layer_number: int) -> None:
-            super().__init__()
-            self.layer_number = layer_number
-
-    class LanguageModel(torch.nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.decoder = torch.nn.Module()
-            self.decoder.layers = torch.nn.ModuleList([LocalLayer(2)])
-            self.share_embeddings_and_output_weights = False
-            self.shared_embedding_or_output_weight = None
-
-    def make_model() -> MiniMaxM3VLModel:
-        config = SimpleNamespace(
-            hidden_size=16,
-            index_n_heads=2,
-            index_head_dim=4,
-            params_dtype=torch.bfloat16,
-            lightning_indexer_layers=[1],
-        )
-        return MiniMaxM3VLModel(
-            config, pre_process=False, build_language_model=lambda **_kwargs: LanguageModel()
-        )
-
-    if torch.distributed.is_initialized():
-        # A launched run (such as Megatron-LM's unit-test CI) saves from its GPUs, with all of its
-        # ranks writing one shared checkpoint.
-        if not torch.cuda.is_available():
-            pytest.skip("A launched run saves from its GPUs.")
-        Utils.initialize_model_parallel(1, 1)
-        try:
-            with TempNamedDir(tmp_path_dist_ckpt / "minimax_m3_lightning_indexers") as path:
-                load_result, expected_state, loaded = _save_and_load_lightning_indexers(
-                    make_model, path, "cuda"
-                )
-        finally:
-            Utils.destroy_model_parallel()
-    else:
-        # A plain pytest run saves on the CPU in its own single-rank gloo group.
-        checkpoint_dir = tmp_path / "checkpoint"
-        checkpoint_dir.mkdir()
-        torch.distributed.init_process_group(
-            "gloo", init_method=f"file://{tmp_path / 'dist_init'}", rank=0, world_size=1
-        )
-        parallel_state.initialize_model_parallel()
-        try:
-            load_result, expected_state, loaded = _save_and_load_lightning_indexers(
-                make_model, checkpoint_dir, "cpu"
-            )
-        finally:
-            parallel_state.destroy_model_parallel()
-            torch.distributed.destroy_process_group()
-
-    assert not load_result.missing_keys
-    assert not load_result.unexpected_keys
-    for name, expected in expected_state.items():
-        torch.testing.assert_close(loaded[name], expected, rtol=0, atol=0)
 
 
 def _vision_config() -> SimpleNamespace:

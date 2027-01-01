@@ -12,15 +12,12 @@ from pathlib import Path
 import pytest
 import torch
 import torch.distributed as dist
-import torch.distributed.checkpoint as dcp
 from torch import nn
 from torch.distributed.checkpoint import FileSystemReader
 from torch.distributed.checkpoint.state_dict import get_model_state_dict, get_optimizer_state_dict
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 from torch.distributed.tensor import DTensor, Shard
 
-from megatron.core.distributed import DistributedDataParallelConfig
-from megatron.core.distributed.fsdp.mcore_fsdp_adapter import FullyShardedDataParallel
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     FsdpContext,
     Placements,
@@ -34,25 +31,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
 from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental.uneven_dtensor import (
     attach_uneven_dtensor_metadata,
 )
-from megatron.core.distributed.fsdp.src.megatron_fsdp.uneven_dtensor import (
-    preprocess_state_dict_for_uneven_dtensor,
-)
-from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
-from megatron.core.models.hybrid.hybrid_model import HybridModel
-from megatron.core.optimizer import OptimizerConfig, get_megatron_optimizer
-from megatron.core.process_groups_config import ProcessGroupCollection
-from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
-from megatron.core.transformer.enums import AttnBackend
-from megatron.core.transformer.fsdp_dtensor_checkpoint import (
-    handle_experts_in_state_dict,
-    handle_swiglu_in_state_dict,
-)
-from megatron.core.transformer.transformer_config import TransformerConfig
 from tests.unit_tests.dist_checkpointing import TempNamedDir
-from tests.unit_tests.distributed.mfsdp_v2.mcore_training_utils import (
-    run_forward_backward_on_microbatches,
-)
-from tests.unit_tests.test_utilities import Utils
 
 
 class _TinyModel(nn.Module):
@@ -205,19 +184,6 @@ def _train_one_step(
     optimizer.step()
 
 
-def _save_through_stable_path(
-    model: nn.Module, optimizer: torch.optim.Optimizer, checkpoint_dir: Path
-) -> None:
-    """Save the same state through Megatron-FSDP's stable, gather-based uneven-DTensor helper."""
-    model_state_dict = get_model_state_dict(model)
-    optimizer_state_dict = get_optimizer_state_dict(model, optimizer)
-    preprocess_state_dict_for_uneven_dtensor(model_state_dict)
-    preprocess_state_dict_for_uneven_dtensor(optimizer_state_dict)
-    dcp.save(
-        {"model": model_state_dict, "optimizer": optimizer_state_dict}, checkpoint_id=checkpoint_dir
-    )
-
-
 def _saved_chunks(checkpoint_dir: Path) -> dict[str, list[tuple[tuple[int, ...], ...]]]:
     """Return every saved tensor's chunks, as sorted (offsets, sizes) pairs keyed by entry."""
     metadata = FileSystemReader(checkpoint_dir).read_metadata()
@@ -364,49 +330,6 @@ def test_checkpoint_roundtrip_default_placements(
     assert any(nonempty_flags), "All ranks had empty local shards."
 
 
-def test_saved_chunks_match_the_stable_path(distributed_setup, tmp_path_dist_ckpt: Path) -> None:
-    """The checkpoint describes the same chunks Megatron-FSDP's stable helper would describe.
-
-    The stable helper recovers each shard's offset with one ``all_gather_object`` per DTensor.
-    Deriving the offsets from the parameter layout instead has to describe exactly the same
-    chunks, otherwise this path would write checkpoints that differ from the stable path's --
-    including the offsets reported for empty shards, which is what makes the two byte-identical.
-    """
-    device = distributed_setup.device
-    world_size = distributed_setup.world_size
-    mesh = init_device_mesh(device.type, (world_size,))
-
-    model, optimizer = _build_packed_sharded(mesh, device)
-    _train_one_step(
-        model, optimizer, device, param_dtype=torch.float32, in_features=4, out_features=16
-    )
-
-    with TempNamedDir(tmp_path_dist_ckpt / "analytic", sync=True) as analytic_dir:
-        save_checkpoint(model, optimizer, analytic_dir)
-        analytic_chunks = _saved_chunks(analytic_dir)
-    with TempNamedDir(tmp_path_dist_ckpt / "stable", sync=True) as stable_dir:
-        _save_through_stable_path(model, optimizer, stable_dir)
-        stable_chunks = _saved_chunks(stable_dir)
-
-    assert analytic_chunks.keys() == stable_chunks.keys()
-    for key, chunks in analytic_chunks.items():
-        assert chunks == stable_chunks[key], f"{key}: chunks differ from the stable path's"
-
-    # Chunk metadata only matters where a canonical Shard(0) split would misplace the data, so
-    # some parameter must really be sharded unevenly for the comparison above to mean anything.
-    # On a single rank nothing can be misplaced: the one shard is the whole tensor.
-    if world_size > 1:
-        uneven = False
-        for key, parameter in model.state_dict().items():
-            saved_rows = sorted(sizes[0] for _, sizes in analytic_chunks[f"model.{key}"])
-            # An empty shard writes nothing, so it has no chunk on either side to compare.
-            even_rows = sorted(
-                rows for rows in _even_shard_rows(parameter.shape[0], world_size) if rows > 0
-            )
-            uneven = uneven or saved_rows != even_rows
-        assert uneven, "No parameter sharded unevenly, so the metadata was not exercised."
-
-
 def test_saved_chunks_tile_every_parameter(distributed_setup, tmp_path_dist_ckpt: Path) -> None:
     """Every saved parameter's chunks cover its global shape exactly once.
 
@@ -494,162 +417,3 @@ def test_metadata_attach_issues_no_collectives(
     attach_uneven_dtensor_metadata(model, model_state_dict, optimizer_state_dict)
 
     assert model_state_dict.keys() == dict(model.named_parameters()).keys()
-
-
-@pytest.mark.parametrize("ep_size", [1, 2, 4])
-@pytest.mark.parametrize("activation", ["gelu", "swiglu"])
-@pytest.mark.parametrize(("optimizer_name", "layer_pattern"), [("adam", "*E"), ("muon", "*-*E")])
-def test_ep_fsdp_checkpoint_roundtrip(
-    distributed_setup, tmp_path_dist_ckpt, ep_size, optimizer_name, layer_pattern, activation
-):
-    """MCore checkpoint save/load reproduces uninterrupted BF16 MoE training.
-
-    Use MCore's existing global expert names and optimizer checkpoint format.
-    EP=1 is the positive control; EP>1 exercises separate dense and expert-DP meshes.
-    """
-    world_size, rank = Utils.world_size, Utils.rank
-    if world_size % ep_size:
-        pytest.skip(f"world_size {world_size} is incompatible with EP={ep_size}.")
-    if optimizer_name == "muon":
-        pytest.importorskip("emerging_optimizers")
-
-    Utils.initialize_model_parallel(1, 1, expert_model_parallel_size=ep_size)
-    try:
-        device = torch.device("cuda", torch.cuda.current_device())
-        groups = ProcessGroupCollection.use_mpu_process_groups()
-
-        def build(seed):
-            torch.manual_seed(seed)
-            model_parallel_cuda_manual_seed(seed)
-            config = TransformerConfig(
-                num_layers=len(layer_pattern),
-                hidden_size=64,
-                num_attention_heads=4,
-                num_moe_experts=8,
-                expert_model_parallel_size=ep_size,
-                moe_token_dispatcher_type="alltoall",
-                moe_router_topk=2,
-                moe_aux_loss_coeff=0.0,
-                moe_grouped_gemm=True,
-                moe_ffn_hidden_size=128,
-                add_bias_linear=False,
-                gradient_accumulation_fusion=False,
-                # GPU initialization uses the expert-parallel RNG stream.
-                use_cpu_initialization=False,
-                bf16=True,
-                params_dtype=torch.bfloat16,
-                gated_linear_unit=activation == "swiglu",
-                activation_func=(
-                    torch.nn.functional.silu if activation == "swiglu" else torch.nn.functional.gelu
-                ),
-                hidden_dropout=0.0,
-                attention_dropout=0.0,
-                attention_backend=AttnBackend.unfused,
-            )
-            model = HybridModel(
-                config=config,
-                hybrid_stack_spec=hybrid_stack_spec,
-                vocab_size=128,
-                max_sequence_length=8,
-                hybrid_layer_pattern=layer_pattern,
-                pg_collection=groups,
-            ).cuda()
-            model = FullyShardedDataParallel(
-                config=config,
-                ddp_config=DistributedDataParallelConfig(
-                    use_megatron_fsdp=True,
-                    megatron_fsdp_version=2,
-                    use_distributed_optimizer=True,
-                    data_parallel_sharding_strategy="optim_grads_params",
-                    megatron_fsdp_main_params_dtype=torch.float32,
-                    megatron_fsdp_main_grads_dtype=torch.bfloat16,
-                    fsdp_all_gather_in_start_param_sync=False,
-                ),
-                module=model,
-                pg_collection=groups,
-            )
-            # Adam keeps BF16 precision-aware moments; Muon uses the config defaults.
-            adam_state = (
-                dict(
-                    use_precision_aware_optimizer=True,
-                    exp_avg_dtype=torch.bfloat16,
-                    exp_avg_sq_dtype=torch.bfloat16,
-                )
-                if optimizer_name == "adam"
-                else {}
-            )
-            optimizer = get_megatron_optimizer(
-                OptimizerConfig(
-                    optimizer=optimizer_name,
-                    lr=0.001,
-                    weight_decay=0.1,
-                    bf16=True,
-                    params_dtype=torch.bfloat16,
-                    use_distributed_optimizer=False,
-                    clip_grad=0.0,
-                    muon_split_qkv=False,
-                    **adam_state,
-                ),
-                [model],
-                use_gloo_process_groups=False,
-            )
-            return model, optimizer
-
-        source, source_optimizer = build(seed=123)
-        torch.manual_seed(4321 + rank)
-        ids = torch.randint(0, 128, (2, 8), device=device)
-        pos = torch.arange(8, device=device).repeat(2, 1)
-        target = torch.randn(2, 8, 128, device=device)
-
-        def train(model, optimizer):
-            def forward():
-                output = model(input_ids=ids, position_ids=pos, attention_mask=None)
-                return torch.nn.functional.mse_loss(output.float(), target)
-
-            losses = []
-            for _ in range(5):
-                model.zero_grad_buffer()
-                optimizer.zero_grad()
-                (loss,) = run_forward_backward_on_microbatches(model, forward)
-                success, _, _ = optimizer.step()
-                assert success
-                dist.all_reduce(loss, op=dist.ReduceOp.AVG)
-                losses.append(loss)
-            return losses
-
-        def checkpoint_state(model, optimizer_state):
-            state = {"model": model.state_dict_for_save_checkpoint(), "optimizer": optimizer_state}
-            if model.config.gated_linear_unit:
-                state["model"], state["optimizer"] = handle_swiglu_in_state_dict(
-                    model.module, state["model"], state["optimizer"]
-                )
-            state["model"] = handle_experts_in_state_dict(
-                state["model"], model.config.num_moe_experts
-            )
-            preprocess_state_dict_for_uneven_dtensor(state)
-            return state
-
-        train(source, source_optimizer)
-        with TempNamedDir(
-            tmp_path_dist_ckpt / f"ep{ep_size}_{optimizer_name}_{activation}_mcore_roundtrip",
-            sync=True,
-        ) as path:
-            dcp.save(
-                checkpoint_state(source, source_optimizer.sharded_state_dict({})),
-                checkpoint_id=path,
-            )
-            destination, destination_optimizer = build(seed=987)
-            raw_model_state = destination.state_dict_for_save_checkpoint()
-            raw_optimizer_state = destination_optimizer.sharded_state_dict({}, is_loading=True)
-            state = checkpoint_state(destination, raw_optimizer_state)
-            dcp.load(state, checkpoint_id=path)
-            destination.load_state_dict(raw_model_state)
-            destination_optimizer.load_state_dict(raw_optimizer_state)
-
-        expected_losses = train(source, source_optimizer)
-        actual_losses = train(destination, destination_optimizer)
-        torch.testing.assert_close(
-            torch.stack(actual_losses), torch.stack(expected_losses), rtol=0, atol=0
-        )
-    finally:
-        Utils.destroy_model_parallel()

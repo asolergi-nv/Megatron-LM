@@ -10,7 +10,6 @@ from __future__ import annotations
 import math
 import os
 from collections.abc import Iterator
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -559,61 +558,6 @@ def test_builder_constructs_native_hybrid_model_on_cpu(tiny_hybrid_model: MuseGl
     torch.testing.assert_close(
         embedding_forward.call_args.kwargs["input_ids"], expected_embedding_ids
     )
-
-
-def test_checkpoint_schema_omits_only_empty_backend_norm_state(
-    tiny_hybrid_model: MuseGlimmerModel,
-) -> None:
-    norm_weight = SimpleNamespace(replica_id=(0, 0, 0))
-    state = {
-        "decoder.layers.0.input_layernorm._extra_state": SimpleNamespace(data=torch.empty(0)),
-        "decoder.layers.0.self_attention.post_layernorm._extra_state": SimpleNamespace(data=None),
-        "decoder.layers.0.pre_mlp_layernorm._extra_state": SimpleNamespace(data=None),
-        "decoder.layers.0.mlp.post_layernorm._extra_state": SimpleNamespace(data=None),
-        "decoder.final_norm._extra_state": SimpleNamespace(data=None),
-        "vision_tower.ln_pre._extra_state": SimpleNamespace(data=None),
-        "vision_tower.layers.0.norm1._extra_state": SimpleNamespace(data=None),
-        "decoder.layers.0.self_attention.linear_qkv._extra_state": SimpleNamespace(
-            data={"scale": 1}
-        ),
-        "decoder.layers.0.input_layernorm.weight": norm_weight,
-    }
-
-    with (
-        patch.object(HybridModel, "sharded_state_dict", return_value=state),
-        patch(
-            "megatron.bridge.models.muse.muse_glimmer.modeling.model.get_pg_rank",
-            side_effect=[3, 4],
-        ),
-    ):
-        result = tiny_hybrid_model.sharded_state_dict()
-
-    assert "decoder.layers.0.input_layernorm._extra_state" not in result
-    assert "decoder.layers.0.self_attention.post_layernorm._extra_state" not in result
-    assert "decoder.layers.0.pre_mlp_layernorm._extra_state" not in result
-    assert "decoder.layers.0.mlp.post_layernorm._extra_state" not in result
-    assert "decoder.final_norm._extra_state" not in result
-    assert "vision_tower.ln_pre._extra_state" not in result
-    assert "vision_tower.layers.0.norm1._extra_state" not in result
-    assert "decoder.layers.0.self_attention.linear_qkv._extra_state" in result
-    assert "decoder.layers.0.input_layernorm.weight" in result
-    assert norm_weight.replica_id == (0, 3, 4)
-
-
-def test_checkpoint_schema_rejects_stateful_backend_norm_state(
-    tiny_hybrid_model: MuseGlimmerModel,
-) -> None:
-    state = {"decoder.layers.0.input_layernorm._extra_state": SimpleNamespace(data=torch.ones(1))}
-
-    with (
-        patch.object(HybridModel, "sharded_state_dict", return_value=state),
-        patch(
-            "megatron.bridge.models.muse.muse_glimmer.modeling.model.get_pg_rank",
-            side_effect=[3, 4],
-        ),
-        pytest.raises(ValueError, match="Transformer Engine norm extra state must be empty"),
-    ):
-        tiny_hybrid_model.sharded_state_dict()
 
 
 def test_strict_load_accepts_only_the_norm_extra_state_saving_omits(

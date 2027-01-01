@@ -2,15 +2,12 @@
 
 import logging
 import math
-import re
 from functools import partial
 from itertools import chain
 from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
 
-from megatron.core.dist_checkpointing.dict_utils import nested_values
-from megatron.core.dist_checkpointing.mapping import LocalNonpersistentObject, ShardedStateDict
 from megatron.core.distributed.param_and_grad_buffer import (
     _compute_default_per_buffer_param_layout,
     _param_uses_quantized_storage,
@@ -150,83 +147,6 @@ def _all_gather_param_group_metadata(param_group, pg_collection):
     all_rank_groups = [None for _ in range(get_pg_size(process_group))]
     torch.distributed.all_gather_object(all_rank_groups, param_group, group=process_group)
     return all_rank_groups
-
-
-def _build_gtp_replica_fold(pg_collection, model_chunks) -> Dict[str, Tuple[int, int]]:
-    """Map each (E)GTP_remat-REPLICATED param to ``(gtp_rank, gtp_remat_size)`` for folding.
-
-    PROBLEM: LayerWise keeps (E)GTP_remat-replicated params (identical per gtp_remat peer) WHOLE, so
-    their optimizer-state ShardedTensors share one key+offset across those peers. The DP-coord reset
-    in ``sharded_state_dict`` would then mark all peers the all-zero "main replica" -> DCP sees N
-    writers for one shard and rejects the save.
-
-    FIX: fold the (e)gtp_remat rank into ``replica_id[1]`` so one peer writes. (E)GTP_remat-SHARDED
-    params (``is_gtp_param``) are offset-sharded and excluded -- each shard already has a
-    distinct offset, hence a unique writer.
-
-    Returns: ``{param_name: (gtp_rank, gtp_remat_size)}``, empty when GTP_remat is unavailable or
-    no group spans >1 rank. Names are bare (all ``module.`` wrappers stripped, layer index
-    collapsed) to match the optimizer-state checkpoint key suffix.
-    """
-    gtp_fold: Dict[str, Tuple[int, int]] = {}
-    try:
-        from megatron.core.tensor_parallel.gtp_api import HAVE_GTP, is_gtp_param
-    except ImportError:
-        return gtp_fold
-    if not HAVE_GTP:
-        return gtp_fold
-
-    assert pg_collection is not None, (
-        "_build_gtp_replica_fold requires a pg_collection carrying gtp_remat/expt_gtp_remat; "
-        "the optimizer factory must materialize it before constructing the optimizer."
-    )
-    gtp_remat_group = getattr(pg_collection, 'gtp_remat', None)
-    egtp_remat_group = getattr(pg_collection, 'expt_gtp_remat', None)
-
-    for model_chunk in model_chunks:
-        for name, p in model_chunk.named_parameters():
-            if is_gtp_param(p):
-                continue
-            grp = egtp_remat_group if getattr(p, 'is_expert_parallel', False) else gtp_remat_group
-            if grp is None or grp.size() <= 1:
-                continue
-            # Normalize the param name so it matches the optimizer-state checkpoint key suffix,
-            # which is wrapper-free and layer-collapsed. Three transforms, in order:
-            #   1. drop every leading 'module.' (DDP + Float16Module can double-wrap the model),
-            #   2. collapse the layer index (the checkpoint key drops it -- a sharded axis), and
-            #   3. collapse SequentialMLP 'local_experts.<N>' to the grouped key 'experts' (the
-            #      checkpoint groups them, matching TEGroupedMLP), else expert replicas collide.
-            # e.g.  'module.module.decoder.layers.3.mlp.router.weight'
-            #         -> 'decoder.layers.mlp.router.weight'
-            nm = name
-            while nm.startswith('module.'):
-                nm = nm[len('module.') :]
-            nm = re.sub(r'\.layers\.\d+\.', '.layers.', nm)
-            nm = re.sub(r'\.local_experts\.\d+\.', '.experts.', nm)
-            gtp_fold[nm] = (grp.rank(), grp.size())
-    return gtp_fold
-
-
-def _fold_replica_id(replica_id, key, gtp_fold: Dict[str, Tuple[int, int]]):
-    """Compute a ShardedTensor's writer-disambiguating replica_id for fixed-DP checkpointing.
-
-    Base reset: keep (PP, TP), zero DP -- every DP rank holds the same shard, so one writer
-    remains. Correct for normal params.
-
-    For an (e)gtp-replicated param (in ``gtp_fold``), reset leaves ``gtp_remat_size`` writers, so
-    fold the peer gtp_remat rank into TP slot to re-spread: ``new_tp = old_tp * gtp_remat_size +
-    gtp_rank`` (rank 0 stays the writer, the others move off the all-zero main replica) -> one
-    writer per shard. Suffix-match (bare fold name vs fully-qualified key) and collapse the key's
-    layer index too, so it matches per-layer and already-collapsed keys.
-    """
-    rid = (*replica_id[:2], 0)
-    if not gtp_fold:
-        return rid
-    key = re.sub(r'\.layers\.\d+\.', '.layers.', key or '')
-    for nm, (gtp_rank, gtp_remat_size) in gtp_fold.items():
-        if key.endswith(nm):
-            return (rid[0], rid[1] * gtp_remat_size + gtp_rank, rid[2])
-    return rid
 
 
 class GraphedGradCopyFloat16Optimizer(Float16OptimizerWithFloat16Params):
@@ -1426,87 +1346,3 @@ class LayerWiseDistributedOptimizer(ChainedOptimizer):
                 self.allgather_params()
 
         return success
-
-    # TODO(deyuf): need to improve dist checkpointing design to properly handle this
-    # fp32_from_fp16_params is list, each sub list could be empty if group is empty
-    # this breaks dist checkpointing assumption since extract_sharded_base drop list structure
-    # for now, we convert it to dict with index as key and convert back in load_state_dict
-    def load_state_dict(self, state_dict):
-        if len(self.chained_optimizers) == 1:
-            wrapped_state_dict = {1: state_dict}
-        else:
-            wrapped_state_dict = state_dict
-        for sd in wrapped_state_dict.values():
-            if 'fp32_from_fp16_params' in sd and isinstance(sd['fp32_from_fp16_params'], dict):
-                log_single_rank(
-                    logger,
-                    logging.INFO,
-                    '[layerwise] converting fp32_from_fp16_params from dict to list',
-                )
-                sd['fp32_from_fp16_params'] = [
-                    v for k, v in sorted(sd['fp32_from_fp16_params'].items())
-                ]
-        super().load_state_dict(state_dict)
-
-    def sharded_state_dict(
-        self, model_sharded_state_dict: ShardedStateDict, is_loading: bool = False, **kwargs
-    ):
-        """
-        Sharded state dict for torch_dist format checkpointing.
-        For fixed DP usage only, set replica_id to 0 for all ShardedTensor.
-        """
-        sharded_state_dict = super().sharded_state_dict(
-            model_sharded_state_dict, is_loading, **kwargs
-        )
-
-        # (E)GTP_remat-replicated -> (gtp_rank, gtp_remat_size), consumed by _fold_replica_id.
-        gtp_fold = _build_gtp_replica_fold(self.pg_collection, self.model_chunks)
-
-        # for fixed DP usage only
-        for sh_base in nested_values(sharded_state_dict):
-            if hasattr(sh_base, 'replica_id'):
-                assert (
-                    isinstance(sh_base.replica_id, int) or len(sh_base.replica_id) == 3
-                ), f'Expected replica_id as int or (PP, TP, DP), got: {sh_base}'
-                if isinstance(sh_base.replica_id, int):
-                    sh_base.replica_id = 0
-                    continue
-                sh_base.replica_id = _fold_replica_id(
-                    sh_base.replica_id, getattr(sh_base, 'key', ''), gtp_fold
-                )
-
-        # later code assume list but chained optimizer fallback to non-list if there's only one
-        if len(self.chained_optimizers) == 1:
-            wrapped_sharded_state_dict = {1: sharded_state_dict}
-        else:
-            wrapped_sharded_state_dict = sharded_state_dict
-
-        # Adjust dict rank 0 output correct global metadata into common_dict
-        for sd in wrapped_sharded_state_dict.values():
-            # wrap empty containers into LocalNonpersistentObject so it won't be saved/loaded
-            # params is already wrapped, we only need to handle fp32_from_fp16_params and state
-            # more details in load_state_dict comment
-            if 'fp32_from_fp16_params' in sd:
-                sd['fp32_from_fp16_params'][:] = [
-                    group if group else LocalNonpersistentObject(group)
-                    for group in sd['fp32_from_fp16_params']
-                ]
-                sd['fp32_from_fp16_params'] = {
-                    i: v for i, v in enumerate(sd['fp32_from_fp16_params'])
-                }
-            # FP32 stores the torch optimizer state directly; mixed precision nests it.
-            optimizer_state = sd.get("optimizer", sd)
-            if not optimizer_state["state"]:
-                optimizer_state["state"] = LocalNonpersistentObject(optimizer_state["state"])
-            # group keys(e.g. 'step') might be missing or not updated
-            for i, group in enumerate(optimizer_state["param_groups"]):
-                # keep local param tensor so we only gather metadata
-                local_params = group.pop('params')
-                # save whether this group is empty, so we can use non-empty rank for metadata
-                group['params'] = bool(local_params.unwrap())
-                all_rank_groups = _all_gather_param_group_metadata(group, self.pg_collection)
-                # find first non-empty group if it exists
-                nonempty_rank_group = next((g for g in all_rank_groups if g['params']), group)
-                nonempty_rank_group['params'] = local_params
-                optimizer_state["param_groups"][i] = nonempty_rank_group
-        return sharded_state_dict

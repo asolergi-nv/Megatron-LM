@@ -602,51 +602,6 @@ def _grouped_moe_block(config):
 
 @pytest.mark.skipif(not te_extension.HAVE_TE, reason="Transformer Engine is not installed")
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_custom_recipe_grouped_moe_checkpoint_extra_state_is_stateless():
-    """Grouped experts must checkpoint without unpickling the CustomRecipe factory.
-
-    TE stores the CustomRecipe object, including its quantizer factory, in the TE extra
-    state, exactly as it does for the built-in recipes. MCore's own ``SafeUnpickler`` cannot
-    decode an arbitrary factory, so the per-GEMM split used by distributed checkpointing
-    stores an empty extra state, which is lossless for a stateless factory.
-    """
-    _skip_unless_fp8_available()
-
-    Utils.initialize_model_parallel(1, 1)
-    try:
-        model_parallel_cuda_manual_seed(123)
-        config = _grouped_moe_config(TEST_FACTORY_PATH)
-        block = _grouped_moe_block(config)
-        hidden_states = torch.randn(
-            16, 2, config.hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True
-        )
-        output = block(hidden_states=hidden_states, attention_mask=None)
-        output.float().square().mean().backward()
-
-        sharded_state_dict = block.sharded_state_dict()
-        grouped_extra_states = {
-            key: value
-            for key, value in sharded_state_dict.items()
-            if ".experts.linear_fc" in key and "_extra_state" in key
-        }
-        assert len(grouped_extra_states) == 4, sorted(grouped_extra_states)
-        for sharded_object in grouped_extra_states.values():
-            assert sharded_object.data.numel() == 0
-
-        # Distributed-checkpoint load path: per-GEMM empty states are merged back by the
-        # grouped linear's load pre-hook without decoding any pickled recipe.
-        grouped_linear = block.layers[0].mlp.experts.linear_fc1
-        grouped_state_dict = grouped_linear.state_dict()
-        grouped_state_dict["_extra_state"] = torch.empty(0, dtype=torch.uint8)
-        for gemm_idx in range(1, grouped_linear.num_gemms):
-            grouped_state_dict[f"_extra_state{gemm_idx}"] = torch.empty(0, dtype=torch.uint8)
-        grouped_linear.load_state_dict(grouped_state_dict)
-    finally:
-        Utils.destroy_model_parallel()
-
-
-@pytest.mark.skipif(not te_extension.HAVE_TE, reason="Transformer Engine is not installed")
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_custom_recipe_grouped_moe_rejects_delayed_scaling_state_on_first_step():
     """Delayed-scaling state cannot be checkpointed per expert, so fail before training on.
 
@@ -667,33 +622,6 @@ def test_custom_recipe_grouped_moe_rejects_delayed_scaling_state_on_first_step()
             r"'decoder\.layers\.0\.mlp\.experts\.linear_fc1'",
         ):
             block(hidden_states=hidden_states, attention_mask=None)
-    finally:
-        Utils.destroy_model_parallel()
-
-
-@pytest.mark.skipif(not te_extension.HAVE_TE, reason="Transformer Engine is not installed")
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-def test_custom_recipe_grouped_moe_checkpoint_save_rejects_delayed_scaling_state(monkeypatch):
-    """The per-expert checkpoint split must never drop delayed-scaling state silently.
-
-    Covers state that the forward check could not observe yet, e.g. delayed scaling returned
-    only for backward roles and saved before the next forward.
-    """
-    _skip_unless_fp8_available()
-
-    Utils.initialize_model_parallel(1, 1)
-    try:
-        model_parallel_cuda_manual_seed(123)
-        block = _grouped_moe_block(_grouped_moe_config(TEST_FACTORY_PATH))
-        hidden_states = torch.randn(
-            16, 2, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True
-        )
-        block(hidden_states=hidden_states, attention_mask=None).float().sum().backward()
-        monkeypatch.setattr(
-            te_extension, "_te_custom_recipe_has_delayed_state", lambda fp8_meta: True
-        )
-        with pytest.raises(RuntimeError, match="cannot be saved in per-expert checkpoints"):
-            block.sharded_state_dict()
     finally:
         Utils.destroy_model_parallel()
 

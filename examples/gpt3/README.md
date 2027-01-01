@@ -1,7 +1,5 @@
 # GPT3 MODEL
 
-For a four-GPU restart with distributed Adam, see [native DCP checkpoints](README-dcp.md).
-
 ## Table of contents
 - [1. Training Setup](#1-training-setup)
 - [2. Configurations](#2-configurations)

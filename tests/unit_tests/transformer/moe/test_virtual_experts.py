@@ -464,7 +464,6 @@ def test_virtual_expert_hybrid_training_parity(monkeypatch, egtp_size):
                     weight_decay=0,
                 ),
                 [model],
-                use_gloo_process_groups=False,
                 pg_collection=pg,
             )
             assert any((getattr(p, 'gtp_remat_size', 1) == 4 for p in model.parameters()))
@@ -1119,7 +1118,7 @@ def test_virtual_expert_recompute_offload_scopes(
                 x.requires_grad_()
                 if enabled and recompute == "full":
 
-                    def replay(input_tensor):
+                    def replay(input_tensor, layer=layer):
                         with get_fp8_context(config):
                             return layer(input_tensor)[0]
 
