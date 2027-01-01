@@ -92,8 +92,7 @@ def init_basic_mock_args(args, tp, pp, bf16=True):
 
 def model_tensors(model):
     """Use native coordinates in parity tests that copy weights without an optimizer."""
-    from megatron.core.checkpointing.dense import model_layout
-    from megatron.core.checkpointing.layout import checkpoint_view
+    from megatron.core.checkpointing.layout import checkpoint_view, model_layout
 
     weights, buffers = model_layout(model)
     return {

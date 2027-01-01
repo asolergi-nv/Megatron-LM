@@ -1413,6 +1413,7 @@ class FP32Optimizer(MegatronOptimizer):
         )
         self.optimizer.load_state_dict(state_dict)
 
+
 class ProxyDict:
     """
     A dictionary-like object that proxies to a list of dictionaries.
@@ -1618,13 +1619,33 @@ class ChainedOptimizer(MegatronOptimizer):
     def state_dict(self):
         if len(self.chained_optimizers) == 1:
             return self.chained_optimizers[0].state_dict()
-        else:
+        if not self._uses_named_adam_state():
             return [optimizer.state_dict() for optimizer in self.chained_optimizers]
+        state, groups = {}, []
+        for optimizer in self.chained_optimizers:
+            child = optimizer.state_dict()
+            for name, fields in child["state"].items():
+                if name in state and name != "embedding.word_embeddings.weight":
+                    raise ValueError(f"Duplicate optimizer state for {name}")
+                state.setdefault(name, fields)
+            groups.extend(child["param_groups"])
+        return {"state": state, "param_groups": groups}
+
+    def _uses_named_adam_state(self):
+        return all(
+            getattr(opt, "is_stub_optimizer", False) or hasattr(opt, "_checkpoint_params")
+            for opt in self.chained_optimizers
+        )
 
     def load_state_dict(self, state_dict):
         # If there is only one optimizer, we read the state dict as a single optimizer.
         if len(self.chained_optimizers) == 1:
             self.chained_optimizers[0].load_state_dict(state_dict)
+            return
+        if self._uses_named_adam_state():
+            for optimizer in self.chained_optimizers:
+                optimizer.load_state_dict(state_dict)
+            self._synchronize_steps()
             return
         if len(self.chained_optimizers) != len(state_dict):
             raise RuntimeError(

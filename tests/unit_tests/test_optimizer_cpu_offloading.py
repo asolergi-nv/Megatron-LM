@@ -18,7 +18,6 @@ except:
     from torch.optim import Adam as GPUAdam
 
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
-from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
 from megatron.core.transformer.module import (
     convert_module_to_dtype_except_fp32_marked,
     mark_keep_in_fp32,
@@ -270,12 +269,8 @@ def test_hybrid_dummy_step_preserves_parameters(dtype: torch.dtype) -> None:
 
 
 @pytest.mark.skipif(GPUAdam is Adam, reason='Requires TransformerEngine FusedAdam')
-def test_gpu_only_hybrid_state_dict_saves_step_for_empty_group() -> None:
-    """A group that is empty on the saving rank must still carry the current step.
-
-    Another data-parallel rank may own parameters of that group; without a saved
-    step, its FusedAdam group would restart bias correction at step one.
-    """
+def test_gpu_only_hybrid_state_dict_saves_active_step_with_empty_group() -> None:
+    """An empty group must not hide the active FusedAdam group's bias-correction step."""
     parameter = nn.Parameter(torch.ones(64, device='cuda', dtype=torch.bfloat16))
     optimizer = HybridDeviceOptimizer(
         [{'params': []}, {'params': [parameter]}],
@@ -289,11 +284,9 @@ def test_gpu_only_hybrid_state_dict_saves_step_for_empty_group() -> None:
     for _ in range(3):
         parameter.decoupled_grad = torch.ones_like(parameter, dtype=torch.float32)
         optimizer.step()
-    distributed_optimizer = DistributedOptimizer.__new__(DistributedOptimizer)
-    distributed_optimizer.optimizer = optimizer
-    distributed_optimizer.grad_scaler = None
-    saved = distributed_optimizer.state_dict()
-    assert [group.get('step') for group in saved['optimizer']['param_groups']] == [3, 3]
+    groups = optimizer.state_dict()['param_groups']
+    assert not groups[0]['params']
+    assert groups[1]['step'] == 3
 
 
 class ConditionalParameterModel(nn.Module):

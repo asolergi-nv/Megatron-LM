@@ -13,7 +13,14 @@ import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 
 from megatron.core.checkpointing import Checkpointer, find_checkpoint
-from megatron.core.checkpointing.layout import _regions, checkpoint_view, global_shape
+from megatron.core.checkpointing.layout import (
+    _regions,
+    checkpoint_view,
+    global_shape,
+    model_layout,
+    restore_view,
+)
+from megatron.core.distributed import DistributedDataParallel
 from megatron.core.tensor_parallel.layers import set_tensor_model_parallel_attributes
 
 
@@ -26,9 +33,8 @@ def test_mid_row_dp_split(axis):
     reference.chunk(2, dim=axis)[1].copy_(tensor)
     shard = tensor.flatten()[4:32]
     saved = checkpoint_view(tensor, shard, 1, 2, 4)
-    copies = []
     dest = torch.full_like(shard, -1)
-    target = checkpoint_view(tensor, dest, 1, 2, 4, restore=copies)
+    target = checkpoint_view(tensor, dest, 1, 2, 4)
     assert len(saved.global_offsets) == 3
     assert sum(map(math.prod, saved.local_sizes)) == shard.numel()
     for offsets, local, shape in zip(
@@ -40,8 +46,8 @@ def test_mid_row_dp_split(axis):
         actual = saved[i : i + rows, j : j + cols]
         assert torch.equal(actual, reference[x : x + rows, y : y + cols])
         target[i : i + rows, j : j + cols].copy_(actual)
-    for live, staged in copies:
-        live.copy_(staged)
+    template = checkpoint_view(tensor, dest, 1, 2, 4, prepare=True)
+    restore_view(template, dest, target)
     assert torch.equal(dest, shard)
 
 
@@ -159,24 +165,20 @@ def test_real_dcp_restart(tmp_path, checkpoint):
 @pytest.mark.parametrize("damage", ["legacy", "version", "dtype", "shape"])
 def test_bad_checkpoint_rejected_before_weight_copy(tmp_path, checkpoint, damage):
     model, ckpt = checkpoint
-    key = "model.decoder.layers.2.weight"
     state = ckpt.state_dict()
-    state[key] = torch.ones_like(state[key])
+    weights = state["model"]
+    key = "decoder.layers.2.weight"
+    weights[key] = torch.ones_like(weights[key])
     if damage == "legacy":
         del state["megatron.version"]
     elif damage == "version":
         state["megatron.version"] += 1
     elif damage == "dtype":
-        state[key] = state[key].bfloat16()
+        weights[key] = weights[key].bfloat16()
     else:
-        state[key] = state[key].T.contiguous()
+        weights[key] = weights[key].T.contiguous()
     path = tmp_path / "bad"
-    dcp.save(
-        state,
-        checkpoint_id=path,
-        process_group=ckpt.group,
-        planner=dcp.DefaultSavePlanner(flatten_state_dict=False),
-    )
+    dcp.save(state, checkpoint_id=path, process_group=ckpt.group)
     before = next(model.parameters()).detach().clone()
     with pytest.raises(ValueError, match="checkpoint"):
         ckpt.load(path)
@@ -184,8 +186,6 @@ def test_bad_checkpoint_rejected_before_weight_copy(tmp_path, checkpoint, damage
 
 
 def test_tied_pipeline_weights_use_one_name(checkpoint):
-    from megatron.core.checkpointing.dense import model_layout
-
     model, _ = checkpoint
     model.share_embeddings_and_output_weights = True
     model.embedding = torch.nn.Module()
@@ -198,13 +198,36 @@ def test_tied_pipeline_weights_use_one_name(checkpoint):
     assert first.primary and not last.primary
 
 
-def test_empty_adam_owner():
-    from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
+def test_ddp_state_dict_default_and_owned_shards():
+    """The ordinary module stays usable. The training wrapper selects the master."""
+    layer = torch.nn.Linear(3, 4, bias=True, dtype=torch.bfloat16)
+    layer.register_buffer("persistent", torch.tensor([7]))
+    layer.register_buffer("scratch", torch.tensor([8]), persistent=False)
+    wrapper = DistributedDataParallel.__new__(DistributedDataParallel)
+    torch.nn.Module.__init__(wrapper)
+    wrapper.module = layer
+    assert wrapper.state_dict()["weight"].dtype == torch.bfloat16
+    assert wrapper.state_dict(keep_vars=True)["weight"] is layer.weight
 
-    optimizer = DistributedOptimizer.__new__(DistributedOptimizer)
-    optimizer.model_param_gbuf_map = {}
-    param = torch.nn.Parameter(torch.zeros(7, 5))
-    assert optimizer.local_checkpoint_tensors(param, include_optimizer=True) == (0, {})
+    wrapper._checkpoint_weights, _ = model_layout([layer])
+    main = torch.arange(6).float()
+    layer.weight._checkpoint_main = main
+    layer.weight._checkpoint_view = checkpoint_view(layer.weight, main, 0, 1, 6, prepare=True)
+    layer.bias._checkpoint_view = None
+    main.add_(0.001)
+    exported = wrapper.state_dict(prefix="model.")
+    assert set(exported) == {"model.weight", "model.persistent"}
+    view = exported["model.weight"]
+    assert view.data_ptr() == main.data_ptr() and view.dtype == torch.float32
+    assert view.global_shape == (4, 3) and view.global_offsets == ((2, 0),)
+    assert view.local_offsets == ((0, 0),) and view.local_sizes == ((2, 3),)
+    assert view is wrapper.state_dict()["weight"]
+    source = {k: v.clone() for k, v in wrapper.state_dict().items()}
+    main.zero_()
+    wrapper.load_state_dict(source)
+    assert torch.equal(main, torch.arange(6).float() + 0.001)
+    with pytest.raises(RuntimeError, match="Missing model"):
+        wrapper.load_state_dict({})
 
 
 def test_failed_asset_write_does_not_publish_checkpoint(tmp_path, checkpoint):
@@ -262,7 +285,16 @@ def test_local_recovery_checks_all_ranges_before_copy(checkpoint):
     assert not model.marker.item()
     assert ckpt.progress.step == 0
 
-    source[key] = saved
+    # The same number of elements may belong to a different part of the weight.
+    del source[key]
+    moved = key.replace("((0, 0),)", "((1, 0),)")
+    assert moved != key
+    source[moved] = saved
+    with pytest.raises(ValueError, match="ownership changed"):
+        ckpt.load_local(manager)
+    assert not model.marker.item()
+
+    source[key] = source.pop(moved)
     ckpt.load_local(manager)
     assert torch.equal(weight, expected)
     assert model.marker.item() == 7

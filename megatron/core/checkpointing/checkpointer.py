@@ -16,9 +16,10 @@ import torch.distributed.checkpoint as dcp
 from megatron.core import tensor_parallel
 from megatron.core.utils import unwrap_model
 
-from .dense import DenseState, adam_groups, group_key, restore_groups
+from .layout import checkpoint_view, model_layout
 
-_VERSION = 1
+_VERSION = 2
+_GROUP = "optimizer.param_groups."
 _HEADER = "megatron.version"
 
 
@@ -109,6 +110,23 @@ def _check_entry(index, name, shape, dtype):
         raise ValueError(f"Incompatible checkpoint tensor {name}, expected {shape} {dtype}")
 
 
+def _tensor_entries(state, prefix=""):
+    """Flat names for DCP metadata checks and the tensor-only local snapshot."""
+    for key, value in state.items():
+        if isinstance(value, dict):
+            yield from _tensor_entries(value, prefix + key + ".")
+        else:
+            yield prefix + key, value
+
+
+def _local_entries(state):
+    """Local recovery cannot reshard. Reject even equal-size slices at a new offset."""
+    for name, tensor in _tensor_entries(state):
+        if hasattr(tensor, "global_offsets"):
+            name = f"local.{tensor.global_offsets}.{tensor.local_sizes}.{name}"
+        yield name, tensor
+
+
 class Checkpointer:
     """Bind live trainer objects once. All operations are collective on process_group."""
 
@@ -166,7 +184,15 @@ class Checkpointer:
             getattr(cfg, "context_parallel_size", 1),
         )
         with self._validate():
-            self.state = DenseState(chunks, optimizer)
+            self.chunks = chunks
+            weights, _ = model_layout(chunks)
+            if optimizer is not None and any(
+                not hasattr(chunk, "_checkpoint_weights") for chunk in chunks
+            ):
+                raise ValueError("Native training checkpoints require dense distributed Adam")
+            # Save a single complete DP partition for TP replicas and tied parameters.
+            self.replicas = {w.name for w in weights.values() if not w.primary}
+            self.replicas.difference_update(w.name for w in weights.values() if w.primary)
 
     @contextmanager
     def _validate(self):
@@ -188,40 +214,100 @@ class Checkpointer:
     def _progress(self):
         return {f"train_state.{k}": v for k, v in self.progress.state_dict().items()}
 
+    def _model_state(self):
+        if self.optimizer is None:
+            # A standalone weights reader has no DDP master bindings. Leave the
+            # module's normal PyTorch state_dict contract untouched.
+            weights, result = model_layout(self.chunks)
+            for param, weight in weights.items():
+                result[weight.name] = checkpoint_view(param, param, weight.tp_rank, weight.tp_size)
+            return result
+
+        result = {}
+        for chunk in self.chunks:
+            for name, view in chunk.state_dict().items():
+                if name in result:
+                    # Tied embeddings can appear on two virtual pipeline chunks.
+                    first = result[name]
+                    if name != "embedding.word_embeddings.weight" or (
+                        first.global_offsets != view.global_offsets
+                        or first.local_sizes != view.local_sizes
+                    ):
+                        raise ValueError(f"Conflicting local entries for {name}")
+                else:
+                    result[name] = view
+        return result
+
     @torch.no_grad()
     def state_dict(self, *, local=False):
-        """Export local weight and Adam views plus tensor-only restart metadata."""
-        save_optim = self.config.save_optim and self.optimizer is not None
-        result = self.state.tensors(save_optim, local=local)
-        result[_HEADER] = torch.tensor(_VERSION)
-        result["megatron.model"] = _pack(self.model_spec)
-        result["megatron.topology"] = torch.tensor(self.topology)
-        result.update(self._progress())
-        if save_optim:
-            for key, value in adam_groups(self.state.optimizers).items():
-                result[key] = _pack(value)
+        """Collect model and optimizer exports. Only small restart records need encoding."""
+        model = self._model_state()
+        for name, tensor in model.items():
+            if hasattr(tensor, "global_shape") and tensor.dtype != torch.float32:
+                raise ValueError(f"No FP32 source for model.{name}")
+        state = {
+            _HEADER: torch.tensor(_VERSION),
+            "megatron.model": _pack(self.model_spec),
+            "megatron.topology": torch.tensor(self.topology),
+            "train_state": self.progress.state_dict(),
+        }
+        if self.config.save_optim and self.optimizer is not None:
+            optim = self.optimizer.state_dict()
+            # A group can span DP owners. Its canonical membership is collected
+            # before DP partitioning and may be split across pipeline stages.
+            for group in optim["param_groups"]:
+                anchor = min(
+                    group["params"], key=lambda n: (n == "embedding.word_embeddings.weight", n)
+                )
+                if _GROUP + anchor in state:
+                    raise ValueError(f"Duplicate optimizer group for {anchor}")
+                state[_GROUP + anchor] = _pack(group)
+            moments = optim["state"]
+            if not local:
+                for name in self.replicas:
+                    moments.pop(name, None)
+            if moments:
+                state["optimizer"] = {"state": moments}
             if self.scheduler is not None:
-                result["scheduler"] = _pack(self.scheduler.state_dict())
+                state["scheduler"] = _pack(self.scheduler.state_dict())
+        if not local:
+            for name in self.replicas:
+                model.pop(name, None)
+        if model:
+            state["model"] = model
         if self.config.save_rng:
-            result[f"rng.rank_{self.rank}"] = _pack(_rng_state())
-        return result
+            state[f"rng.rank_{self.rank}"] = _pack(_rng_state())
+        return dict(_local_entries(state)) if local else state
 
     def save(self, path, *, write_assets=None):
         """Write a new step. DCP publishes .metadata last, after all other files."""
         path = Path(path)
         with self._validate():
             if (path / ".metadata").exists():
-                raise FileExistsError(f"Refusing to overwrite completed checkpoint {path}")
+                raise FileExistsError(f"Refusing to overwrite completed checkpoint at {path}")
             state = self.state_dict()
             if self.rank == 0 and write_assets is not None:
                 path.mkdir(parents=True, exist_ok=True)
                 write_assets(path)
-        return dcp.save(
-            state,
-            checkpoint_id=path,
-            process_group=self.group,
-            planner=dcp.DefaultSavePlanner(flatten_state_dict=False),
-        )
+        return dcp.save(state, checkpoint_id=path, process_group=self.group)
+
+    def _targets(self, resume_optim):
+        state = {"model": self._model_state()}
+        if resume_optim:
+            state["optimizer"] = {"state": self.optimizer.state_dict()["state"]}
+        return state
+
+    def _restore(self, targets, decoded):
+        if self.optimizer is None:
+            return
+        # A bad Adam group on one rank must stop its peers before the bucket gathers.
+        with self._validate():
+            for chunk in self.chunks:
+                chunk.load_state_dict(targets["model"], strict=False)
+            if "optimizer" in targets:
+                groups = [v for k, v in decoded.items() if k.startswith(_GROUP)]
+                self.optimizer.load_state_dict({**targets["optimizer"], "param_groups": groups})
+        self.optimizer.quantize_and_sync_model_params_from_main_params()
 
     def save_local(self, manager):
         """Hand NVRx a per-rank snapshot without checkpoint mapping or TP deduplication."""
@@ -253,11 +339,10 @@ class Checkpointer:
             decoded = {
                 k: _unpack(v.cpu())
                 for k, v in source.items()
-                if k.startswith("optimizer.groups.") or k in ("scheduler", f"rng.rank_{self.rank}")
+                if k.startswith(_GROUP) or k in ("scheduler", f"rng.rank_{self.rank}")
             }
-            if resume_optim:
-                restore_groups(self.state.optimizers, decoded)
-            targets = self.state.tensors(resume_optim, local=True)
+            state = self._targets(resume_optim)
+            targets = dict(_local_entries(state))
             for name, value in targets.items():
                 saved = source.get(name)
                 if saved is None or saved.shape != value.shape or saved.dtype != value.dtype:
@@ -268,6 +353,7 @@ class Checkpointer:
                 raise ValueError("Missing local scheduler state")
         for name, value in targets.items():
             value.copy_(source[name])
+        self._restore(state, decoded)
         self._finish_load(source, decoded, resume_optim, self.config.load_rng, False)
 
     def _read(self, reader, state):
@@ -302,11 +388,7 @@ class Checkpointer:
             if resume_optim:
                 if self.scheduler is not None:
                     records.add("scheduler")
-                for opt in self.state.optimizers:
-                    for group in opt.optimizer.param_groups:
-                        key = group_key(group)
-                        if group["params"] or key in index:
-                            records.add(key)
+                records.update(k for k in index if k.startswith(_GROUP))
             for key in records:
                 entry = index.get(key)
                 if not isinstance(entry, dcp.TensorStorageMetadata) or len(entry.size) != 1:
@@ -314,11 +396,8 @@ class Checkpointer:
                 small[key] = torch.empty(entry.size, dtype=torch.uint8)
             for name, tensor in small.items():
                 _check_entry(index, name, tuple(tensor.shape), tensor.dtype)
-            for name, shape, dtype in self.state.expected(resume_optim):
-                _check_entry(index, name, shape, dtype)
 
-        # Read small records first. In particular, optimizer group steps must
-        # be known before DistributedOptimizer materializes lazy Adam slots.
+        # Validate the training metadata before writing to live parameter storage.
         self._read(reader, small)
         with self._validate():
             if small[_HEADER].item() != _VERSION:
@@ -333,21 +412,24 @@ class Checkpointer:
                     raise ValueError(
                         f"Incompatible checkpoint model setting {key}, expected {expected}"
                     )
-            if resume_optim:
-                restore_groups(self.state.optimizers, decoded)
-            copies = []
-            tensors = self.state.tensors(resume_optim, restore=copies)
+            state = self._targets(resume_optim)
+            tensors = dict(_tensor_entries(state))
+            for name, value in tensors.items():
+                shape = getattr(value, "global_shape", tuple(value.shape))
+                dtype = (
+                    torch.float32
+                    if self.optimizer is None and hasattr(value, "global_shape")
+                    else value.dtype
+                )
+                _check_entry(index, name, shape, dtype)
 
-        # Even a rank with no locally owned elements must join the collective.
+        # Ranks with no owned tensors also participate.
         tensors[_HEADER] = small[_HEADER]
         self._read(reader, tensors)
-        for live, staged in copies:
-            live.copy_(staged)
+        self._restore(state, decoded)
         self._finish_load(small, decoded, resume_optim, resume_rng, weights_only)
 
     def _finish_load(self, small, decoded, resume_optim, resume_rng, weights_only):
-        if self.optimizer is not None:
-            self.optimizer.quantize_and_sync_model_params_from_main_params()
         if not weights_only:
             self.progress.load_state_dict(
                 {key: small[f"train_state.{key}"] for key in self.progress.state_dict()}

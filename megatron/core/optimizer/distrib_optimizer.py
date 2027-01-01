@@ -33,6 +33,7 @@ except ImportError:
 from megatron.core.optimizer.cpu_offloading import HybridDeviceOptimizer
 
 from .. import tensor_parallel
+from ..checkpointing.layout import checkpoint_view, export_view, model_layout, restore_view
 from ..config_logger import has_config_logger_enabled, log_config_to_disk
 from ..distributed.param_and_grad_buffer import (
     _ParamAndGradBuffer,
@@ -67,6 +68,7 @@ from .param_norm_constraints import (
 )
 
 logger = getLogger(__name__)
+
 
 def _get_dtype_key(param_dtype):
     """Identify a buffer by storage dtype, independently of the gradient dtype."""
@@ -771,6 +773,9 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             self._build_optimizer_group_ranges(self.optimizer.param_groups, self.gbuf_ranges)
         )
 
+        # Capture membership before the full parameters are replaced by local shards.
+        checkpoint_groups = [tuple(group["params"]) for group in self.optimizer.param_groups]
+
         # Allocate main param shards.
         (
             self.model_float16_groups,
@@ -790,6 +795,19 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
             self.optimizer.param_groups = [g["orig_group"] for g in self.opt_group_ranges]
             self.optimizer.load_state_dict(self.optimizer.state_dict())
 
+        cfg = get_model_config(self.model_chunks[0])
+        if (
+            config.optimizer == "adam"
+            and not config.optimizer_cpu_offload
+            and not config.use_precision_aware_optimizer_no_fp8_or_ds_fp8
+            and not self.grad_scaler
+            and not getattr(cfg, "num_moe_experts", None)
+            and not getattr(cfg, "fp8", None)
+            and not getattr(cfg, "fp4", None)
+            and getattr(cfg, "gtp_weight_remat_size", 1) <= 1
+        ):
+            self._bind_checkpoint_views(checkpoint_groups)
+
     def _get_model_param_range_map(self, param: torch.nn.Parameter):
         """
         Given a model param, get the index sub-range of the param that this
@@ -807,30 +825,35 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         param_range = self._get_model_param_range_map(param)["param"]
         return param_range.start, param_range.end
 
-    def local_checkpoint_tensors(
-        self, param: torch.nn.Parameter, *, include_optimizer: bool
-    ) -> Tuple[int, Dict[str, torch.Tensor]]:
-        """Return the local offset and FP32 views for one model parameter.
+    def _bind_checkpoint_views(self, groups):
+        """Bind the optimizer's existing FP32 shards after the DP ranges are final."""
+        self._checkpoint_params = {}
+        self._checkpoint_groups = []
+        names = {}
+        for chunk in self.model_chunks:
+            weights, _ = model_layout([chunk])
+            chunk._checkpoint_weights = weights
+            names.update(weights)
 
-        The offset is relative to the TP-local weight, independent of bucket
-        placement and inter-parameter padding. An empty dict means another DP
-        rank holds the entire weight. Query after Adam has allocated its slots
-        (or after restoring the parameter groups for a cold restart).
-        """
-        start, end = self._local_param_range(param)
-        if start == end:
-            return start, {}
-        tensors = self._get_main_param_and_optimizer_states(param)
-        if include_optimizer:
-            tensors.pop("step", None)  # Step is stored once with the optimizer group.
-            if tensors.keys() != {"param", "exp_avg", "exp_avg_sq"}:
-                raise ValueError("Expected an FP32 master and both initialized Adam moments")
-        else:
-            tensors = {"param": tensors["param"]}
-        for name, tensor in tensors.items():
-            if tensor.numel() != end - start or tensor.dtype != torch.float32:
-                raise ValueError(f"Expected {end - start} owned FP32 values for {name}")
-        return start, tensors
+        # Keep membership before DP slicing, even for a group split between ranks.
+        for group in groups:
+            members = sorted({names[p].name for p in group})
+            self._checkpoint_groups.append(members)
+            for param in group:
+                weight = names[param]
+                start, end = self._local_param_range(param)
+                if start == end:
+                    param._checkpoint_view = None
+                    continue
+                index, order = self.model_param_group_index_map[param]
+                main = self.optimizer.param_groups[index]["params"][order]
+                if main.dtype != torch.float32 or main.numel() != end - start:
+                    raise ValueError(f"Invalid FP32 master shard for {weight.name}")
+                param._checkpoint_main = main
+                param._checkpoint_view = checkpoint_view(
+                    param, main, weight.tp_rank, weight.tp_size, start, prepare=True
+                )
+                self._checkpoint_params[param] = weight.name
 
     def _configure_param_norm_constraints(self, param_norm_check: Optional[ParamNormCheck]) -> None:
         """Build the local plan and report setup errors to the factory check, if supplied."""
@@ -919,163 +942,83 @@ class DistributedOptimizer(MixedPrecisionOptimizer):
         }
         return dtype_map.get(key, torch.float32)
 
-    @staticmethod
-    def _common_group_step(param_groups):
-        """Return the step shared by non-empty groups, or None if none has a step."""
-        steps = {group["step"] for group in param_groups if group["params"] and "step" in group}
-        assert len(steps) <= 1, f"steps: {steps}"
-        return next(iter(steps), None)
-
+    @torch.no_grad()
     def state_dict(self):
-        """Return group settings and counters. DCP reads tensors from the owner views."""
-        inner_state_dict = self.optimizer.state_dict()
-        state_dict = {}
+        """Expose Adam slots by global parameter name. DDP exports the masters."""
+        if self.is_stub_optimizer:
+            return {"state": {}, "param_groups": []}
+        if not hasattr(self, "_checkpoint_params"):
+            raise ValueError("Native checkpoints require distributed Adam with FP32 masters")
 
-        # Extract 'step', for non-Apex/TE support.
-        if not HAVE_APEX_OR_TE:
-            steps = list(set([s["step"].item() for s in inner_state_dict["state"].values()]))
-            assert len(steps) == 1
-            step = steps[0]
-        elif isinstance(self.optimizer, HybridDeviceOptimizer):
-            step = None
-            for optimizer in self.optimizer.sub_optimizers:
-                if isinstance(optimizer, (torch.optim.Adam, torch.optim.AdamW)):
-                    if len(optimizer.state) == 0:
-                        continue
-                    steps = list(set([s["step"].item() for s in optimizer.state.values()]))
-                    assert len(steps) == 1, f"steps: {optimizer.state}"
-                    step = steps[0]
-                    break
-            if step is None:
-                # No CPU-owned state on this rank: use the FusedAdam counters that
-                # the hybrid optimizer mirrors into its groups, so that groups that
-                # are empty on this rank are still saved with the current step.
-                step = self._common_group_step(self.optimizer.param_groups)
-        elif USING_TE_OPTIMIZER or USING_APEX_OPTIMIZER:
-            # Extract 'step', for TE FusedAdam support.
-            step = self._common_group_step(inner_state_dict["param_groups"])
-
-        # Optimizer state (do not store parameter state here).
-        state_dict['optimizer'] = {k: v for k, v in inner_state_dict.items() if k != "state"}
-        for param_group in state_dict["optimizer"]["param_groups"]:
-            del param_group["params"]
+        state = {}
+        groups = []
+        for group, names in zip(self.optimizer.param_groups, self._checkpoint_groups, strict=True):
+            if not group["params"]:
+                continue
+            metadata = {key: value for key, value in group.items() if key != "params"}
+            # FusedAdam stores its bias-correction step on the group. torch.optim
+            # stores it in each slot instead.
             if not HAVE_APEX_OR_TE:
-                # Native PyTorch param group requires step (i.e., iteration).
-                param_group["step"] = step
-            elif (
-                USING_TE_OPTIMIZER
-                or USING_APEX_OPTIMIZER
-                or isinstance(self.optimizer, HybridDeviceOptimizer)
-            ) and step is not None:
-                # TE FusedAdam will not accumulate step for empty param groups, so we need to
-                # align the step across param groups.
-                param_group["step"] = int(step)
+                steps = {
+                    int(self.optimizer.state.get(p, {}).get("step", 0)) for p in group["params"]
+                }
+                if len(steps) != 1:
+                    raise ValueError("Inconsistent Adam steps within a parameter group")
+                metadata["step"] = steps.pop()
+            groups.append({**metadata, "params": names})
 
-        # Grad scaler state.
-        if self.grad_scaler:
-            state_dict['grad_scaler'] = self.grad_scaler.state_dict()
+        for param, name in self._checkpoint_params.items():
+            main = param._checkpoint_main
+            slots = self.optimizer.state[main]
+            if not slots:
+                # A cold DCP load needs writable destinations before the first update.
+                for field in self.optimizer_state_keys:
+                    slots[field] = torch.zeros_like(main)
+                if not HAVE_APEX_OR_TE:
+                    slots["step"] = torch.tensor(0.0)
+            fields = {}
+            for field in self.optimizer_state_keys:
+                value = slots[field]
+                if value.dtype != torch.float32 or value.numel() != main.numel():
+                    raise ValueError(f"Expected FP32 {field} matching {name}")
+                fields[field] = export_view(param._checkpoint_view, value)
+            state[name] = fields
+        return {"state": state, "param_groups": groups}
 
-        return state_dict
-
+    @torch.no_grad()
     def load_state_dict(self, state_dict):
-        """Restore group settings and allocate the local slots that DCP will fill."""
-        if self.ddp_config.use_megatron_fsdp:
-            self.optimizer.load_state_dict(state_dict)
+        """Match groups by membership and restore only the current owner's moments."""
+        if self.is_stub_optimizer:
             return
+        by_name = {}
+        for group in state_dict["param_groups"]:
+            settings = {key: value for key, value in group.items() if key != "params"}
+            for name in group["params"]:
+                if name in by_name and by_name[name] != settings:
+                    raise ValueError(f"Conflicting checkpoint groups for {name}")
+                by_name[name] = settings
 
-        if len(self.optimizer.state) == 0:
-            if isinstance(self.optimizer, HybridDeviceOptimizer):
-                self.optimizer.dummy_step()
+        for group, names in zip(self.optimizer.param_groups, self._checkpoint_groups, strict=True):
+            if not group["params"]:
+                continue
+            if not names or any(name not in by_name for name in names):
+                raise ValueError(f"Missing checkpoint group for {names}")
+            settings = by_name[names[0]]
+            if any(by_name[name] != settings for name in names):
+                raise ValueError(f"Checkpoint groups disagree for {names}")
+            group.update(settings)
+            if not HAVE_APEX_OR_TE:
+                step = group.pop("step")
+                for main in group["params"]:
+                    self.optimizer.state[main]["step"] = torch.tensor(float(step))
 
-        # The checkpoint reader has matched groups by their stable identifiers.
-        inner_state_dict = self.optimizer.state_dict()
-        state_dict_param_groups = [
-            {**saved, "params": current["params"]}
-            for saved, current in zip(
-                state_dict["optimizer"]["param_groups"], inner_state_dict["param_groups"], strict=True
-            )
-        ]
-
-        # Allocate or retrieve optimizer state (i.e., tensors).
-        if len(self.optimizer.state) == 0:
-            # Allocate empty optimizer state if not previously initialized.
-            # - If len(self.optimizer.state) == 0, this means that the optimizer
-            #   state has not been previously initialized. Once it has been
-            #   initialized, we skip this code block to avoid reallocating
-            #   empty tensors (i.e., torch.empty), which in turn reduces memory
-            #   fragmentation.
-            # - Real data is filled directly by DCP.
-            state_dict_state = []
-            for gbuf_range_maps in self.gbuf_ranges:
-                for gbuf_range_map_for_all_buckets in gbuf_range_maps.values():
-                    for gbuf_range_map in gbuf_range_map_for_all_buckets:
-                        for model_param, param_range_map in gbuf_range_map["param_map"].items():
-
-                            # Get parameter ordering information (see method docstring
-                            # for details).
-                            group_index, group_order = self.model_param_group_index_map[model_param]
-                            state_order = inner_state_dict["param_groups"][group_index]["params"][
-                                group_order
-                            ]
-
-                            # Allocate dummy tensors.
-                            numel = len(param_range_map["gbuf_world"])
-                            init_shard = lambda dtype=torch.float32: torch.empty(
-                                (numel,), dtype=dtype, device=torch.cuda.current_device()
-                            )
-
-                            # For precision_aware_optimizer, the empty tensors should also be
-                            #  initialized with the correct dtype.
-                            tensors = {
-                                key: init_shard(self._get_state_key_dtype(key))
-                                for key in self.optimizer_state_keys
-                            }
-                            if self.config.use_precision_aware_optimizer_no_fp8_or_ds_fp8:
-                                if self.config.store_param_remainders and self.config.bf16:
-                                    tensors["master_param"] = init_shard(torch.int16)
-                                else:
-                                    tensors["master_param"] = init_shard(
-                                        self.config.main_params_dtype
-                                    )
-                            state_dict_state.append((state_order, tensors))
-
-            # Sort by state order (see method docstring for details).
-            state_dict_state.sort(key=lambda s: s[0])
-            state_dict_state = {s[0]: s[1] for s in state_dict_state}
-
-        else:
-            # Retrieve existing optimizer state.
-            state_dict_state = inner_state_dict["state"]
-
-        # Extract 'step', for non-Apex/TE support.
-        if not HAVE_APEX_OR_TE:
-            steps = list(set([g["step"] for g in state_dict["optimizer"]["param_groups"]]))
-            assert len(steps) == 1
-            step = torch.tensor(steps[0], dtype=torch.float)
-
-            for s in state_dict_state.values():
-                # Native PyTorch state dict requires step (i.e., iteration).
-                s["step"] = step.detach().clone()
-        elif isinstance(self.optimizer, HybridDeviceOptimizer):
-            # Handle Torch AdamW special case, which, unlike FusedAdam, Torch AdamW
-            # has an extra optimizer state "step".
-            steps = list(
-                set([g["step"] for g in state_dict["optimizer"]["param_groups"] if "step" in g])
-            )
-            if len(steps) != 0:
-                assert len(steps) == 1, f"steps: {steps}"
-                step = torch.tensor(steps[0], dtype=torch.float32, device="cpu")
-                for v in state_dict_state.values():
-                    if "step" in v:
-                        v["step"] = step.detach().clone()
-
-        # Optimizer.
-        self.optimizer.load_state_dict(
-            {"state": state_dict_state, "param_groups": state_dict_param_groups}
-        )
-
-        if self.grad_scaler is not None:
-            self.grad_scaler.load_state_dict(state_dict["grad_scaler"])
+        for param, name in self._checkpoint_params.items():
+            main = param._checkpoint_main
+            slots = self.optimizer.state[main]
+            for field in self.optimizer_state_keys:
+                if field not in slots:
+                    slots[field] = torch.empty_like(main)
+                restore_view(param._checkpoint_view, slots[field], state_dict["state"][name][field])
 
     def _get_main_param_and_optimizer_states(self, model_param):
         """Return a dict containing the main param and optimizer states corresponding to the input

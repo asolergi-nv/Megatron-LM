@@ -3,11 +3,13 @@
 import logging
 import math
 import weakref
+from collections import OrderedDict
 from contextlib import contextmanager
 from typing import Optional
 
 import torch
 
+from ..checkpointing.layout import checkpoint_buffers, checkpoint_view, export_view, restore_view
 from ..config_logger import has_config_logger_enabled, log_config_to_disk
 from ..optimizer.param_layout import FullParamLayout
 from ..process_groups_config import ProcessGroupCollection
@@ -587,6 +589,50 @@ class DistributedDataParallel(_BaseDataParallel):
         if self.use_forward_hook:
             self.enable_forward_pre_hook()
         self.overlap_param_gather_with_optimizer_step = False
+
+    def state_dict(self, prefix='', keep_vars=False, destination=None):
+        """Expose the FP32 slices bound by distributed Adam, including on weights-only saves."""
+        if not hasattr(self, "_checkpoint_weights"):
+            return super().state_dict(prefix=prefix, keep_vars=keep_vars, destination=destination)
+
+        if destination is None:
+            destination = OrderedDict()
+        for param, weight in self._checkpoint_weights.items():
+            if not param.requires_grad:
+                view = checkpoint_view(param, param, weight.tp_rank, weight.tp_size)
+            elif param._checkpoint_view is None:
+                continue  # Another DP rank owns the entire parameter.
+            else:
+                view = export_view(param._checkpoint_view, param._checkpoint_main)
+            destination[prefix + weight.name] = view
+        for name, buffer in checkpoint_buffers(self.module):
+            destination[prefix + name] = buffer
+        return destination
+
+    @torch.no_grad()
+    def load_state_dict(self, state_dict, strict=True):
+        """Restore master storage. The optimizer synchronizes compute weights once per restart."""
+        if not hasattr(self, "_checkpoint_weights"):
+            return super().load_state_dict(state_dict, strict=strict)
+
+        targets = {}
+        for param, weight in self._checkpoint_weights.items():
+            if not param.requires_grad:
+                targets[weight.name] = (param, param)
+            elif param._checkpoint_view is not None:
+                targets[weight.name] = (param._checkpoint_view, param._checkpoint_main)
+        for name, buffer in checkpoint_buffers(self.module):
+            targets[name] = (buffer, buffer)
+        missing = targets.keys() - state_dict.keys()
+        extra = state_dict.keys() - targets.keys()
+        if strict and (missing or extra):
+            raise RuntimeError(
+                f"Missing model entries {sorted(missing)}, unexpected {sorted(extra)}"
+            )
+        for name, (template, storage) in targets.items():
+            if name in state_dict:
+                restore_view(template, storage, state_dict[name])
+        return torch.nn.modules.module._IncompatibleKeys(sorted(missing), sorted(extra))
 
     def _check_param_gather_order_agrees(self):
         """Check that all ranks of each data-parallel group use the same param gather order.

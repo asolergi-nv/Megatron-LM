@@ -3,7 +3,6 @@
 import pytest
 import torch
 
-from megatron.core.checkpointing.layout import checkpoint_view
 from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer, Range
 from megatron.core.optimizer.optimizer_config import OptimizerConfig
 
@@ -45,15 +44,20 @@ def test_adam_views_exclude_internal_and_final_bucket_padding(dp_rank):
         'exp_avg_sq': torch.full_like(parameter, 2),
     }
 
-    offset, fields = optimizer.local_checkpoint_tensors(parameter, include_optimizer=True)
-    assert set(fields) == {"param", "exp_avg", "exp_avg_sq"}
-    assert offset == 0
-    for tensor in fields.values():
-        shard = checkpoint_view(parameter, tensor, 0, 1, offset)
-        assert shard.data_ptr() == tensor.data_ptr()
+    optimizer.is_stub_optimizer = False
+    model = torch.nn.Module()
+    model.register_parameter("weight", parameter)
+    optimizer.model_chunks = [model]
+    optimizer._bind_checkpoint_views([[parameter]])
+    state = optimizer.state_dict()
+    assert state["param_groups"][0]["params"] == ["weight"]
+    fields = state["state"]["weight"]
+    assert set(fields) == {"exp_avg", "exp_avg_sq"}
+    assert parameter._checkpoint_view.data_ptr() == parameter.data_ptr()
+    for name, shard in fields.items():
+        assert shard.data_ptr() == optimizer.optimizer.state[parameter][name].data_ptr()
         assert shard.global_shape == (length,)
         assert shard.global_offsets == ((0,),)
         assert shard.local_offsets == ((0,),)
         assert shard.local_sizes == ((length,),)
         assert torch.isfinite(shard).all()
-    assert torch.equal(fields["param"], parameter)

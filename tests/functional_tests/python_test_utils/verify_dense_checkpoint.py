@@ -110,17 +110,19 @@ def _step(model, optimizer, step):
 
 
 def _compare(actual, reference, *, weights_only=False):
-    model, _, ckpt = actual
-    target, _, expected = reference
+    model, optimizer, ckpt = actual
+    target, reference_optimizer, expected = reference
+    owner = optimizer.chained_optimizers[0]
+    other = reference_optimizer.chained_optimizers[0]
     assert ckpt.progress.iteration == (0 if weights_only else expected.progress.iteration)
     assert torch.equal(model.marker, target.marker)
     for p, q in zip(model.parameters(), target.parameters(), strict=True):
         torch.testing.assert_close(p, q, rtol=0, atol=0)
-        if p not in ckpt.state.owners:
-            assert q not in expected.state.owners
+        if p not in owner.model_param_gbuf_map:
+            assert q not in other.model_param_gbuf_map
             continue
-        live = ckpt.state.owners[p]._get_main_param_and_optimizer_states(p)
-        ref = expected.state.owners[q]._get_main_param_and_optimizer_states(q)
+        live = owner._get_main_param_and_optimizer_states(p)
+        ref = other._get_main_param_and_optimizer_states(q)
         if weights_only:
             torch.testing.assert_close(live["param"], ref["param"], rtol=0, atol=0)
             continue
@@ -148,7 +150,28 @@ def main():
                 patch.object(dist, "all_gather", side_effect=AssertionError),
                 patch.object(dist, "gather", side_effect=AssertionError),
             ):
-                ckpt.state_dict()
+                state = ckpt.state_dict()
+                model, optimizer, _ = actual
+                weights = ckpt.chunks[0].state_dict()
+                adam = optimizer.state_dict()
+                assert set(adam) == {"state", "param_groups"}
+                assert {n for g in adam["param_groups"] for n in g["params"]} >= set(adam["state"])
+                for name, param in model.named_parameters():
+                    if param.main_param is None:
+                        assert name not in weights and name not in adam["state"]
+                        continue
+                    view = weights[name]
+                    assert view.dtype == torch.float32
+                    assert set(adam["state"][name]) == {"exp_avg", "exp_avg_sq"}
+                    assert name in state["model"]
+                    for moment in adam["state"][name].values():
+                        for field in (
+                            "global_shape",
+                            "global_offsets",
+                            "local_offsets",
+                            "local_sizes",
+                        ):
+                            assert getattr(view, field) == getattr(moment, field)
             ckpt.save(args.path)
             index = dcp.FileSystemReader(args.path).read_metadata().state_dict_metadata
             for layer, shape in (("linear_fc1", (264, 67)), ("linear_fc2", (133, 132))):
@@ -159,7 +182,10 @@ def main():
                 ):
                     assert tuple(index[key].size) == shape
                     assert index[key].properties.dtype == torch.float32
-            assert not any("bucket" in key or "fp32_param" in key for key in index)
+            assert any(key.startswith("optimizer.param_groups.") for key in index)
+            assert not any(
+                "bucket" in key or "fp32_param" in key or "chained_" in key for key in index
+            )
             ckpt.config.save_optim = False
             metadata = ckpt.save(args.path + "-weights").state_dict_metadata
             assert not any(k.startswith("optimizer.") for k in metadata)
