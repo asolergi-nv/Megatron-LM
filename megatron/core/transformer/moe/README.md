@@ -169,8 +169,6 @@ The local backend still selects `SequentialMLP` even with `moe_grouped_gemm=True
 the Transformer Engine backend to use `TEGroupedMLP`. Grouped experts require `add_bias_linear=False` or
 `bias_dropout_fusion=False` when using linear biases.
 
-With `--use-checkpoint-args`, an explicitly saved `moe_grouped_gemm` setting is still restored;
-changing the default does not convert a SequentialMLP checkpoint's weight or optimizer layout.
 The dispatcher remains a runtime choice: pass `--moe-token-dispatcher-type alltoall` explicitly
 to retain it when resuming. Inference-specific dispatchers and optional GroupedTensor, fused MLP,
 and single-grouped-weight settings retain their existing defaults.
@@ -1183,8 +1181,6 @@ LOGGING_ARGS=(
     --save $CHECKPOINT_PATH
     --load $CHECKPOINT_PATH
     --tensorboard-dir "${CHECKPOINT_PATH}/tensorboard"
-    --ckpt-format torch_dist
-    --auto-detect-ckpt-format
 )
 
 torchrun ${DISTRIBUTED_ARGS[@]} pretrain_gpt.py \

@@ -12,7 +12,6 @@ export HF_DATASETS_CACHE="/tmp/hf_datasets_cache"
 # Extra arguments of this script
 MLM_DEFAULT_ARGS=" \
     --distributed-timeout-minutes 30 \
-    --auto-detect-ckpt-format \
     --finetune \
 "
 

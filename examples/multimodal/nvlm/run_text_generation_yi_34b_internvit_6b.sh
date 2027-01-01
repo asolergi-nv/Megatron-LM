@@ -118,7 +118,6 @@ do
         --patch-dim 14 \
         --use-te \
         --transformer-impl transformer_engine \
-        --use-checkpoint-args \
         --out-seq-length 16 \
         --temperature 1.0 \
         --patch-dim 14 \
@@ -135,6 +134,5 @@ do
         --gt-path ${GROUNDTRUTH_PATH} \
         ${EXTRA_ARGS} \
         --task ${TASK} \
-        --image-tag-type nvlm \
-        --ckpt-format torch
+        --image-tag-type nvlm
 done

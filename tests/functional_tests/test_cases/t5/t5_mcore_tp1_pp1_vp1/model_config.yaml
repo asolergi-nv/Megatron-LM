@@ -49,7 +49,6 @@ MODEL_ARGS:
   --distributed-backend: nccl
   --data-cache-path: ${DATA_CACHE_PATH}
   --deterministic-mode: true
-  --ckpt-format: torch
   --log-memory-to-tensorboard: true
   # Synchronous data loading: the default 2 persistent dataloader workers
   # (pin_memory, no DataLoader timeout) can stall on the CI data mount, leaving

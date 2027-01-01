@@ -52,8 +52,6 @@ fi
 OPTIONS=" \
     --apply-layernorm-1p \
     --attention-softmax-in-fp32 \
-    --use-checkpoint-args \
-    --no-use-tokenizer-model-from-checkpoint-args \
     --use-distributed-optimizer \
     --transformer-impl transformer_engine \
     --use-te \
@@ -123,8 +121,7 @@ OPTIONS=" \
     --disable-vision-class-token \
     ${EXTRA_ARGS} \
     --distributed-timeout-minutes 60 \
-    --allow-missing-vision-projection-checkpoint \
-    --ckpt-format torch
+    --allow-missing-vision-projection-checkpoint
 "
 
 export NVTE_APPLY_QK_LAYER_SCALING=0

@@ -129,14 +129,9 @@ MODEL_ARGS:
   --eval-interval: 200
 
   # Add checkpointing args
-  --auto-detect-ckpt-format:
-    true
-    # Add checkpointing args
   --save: ${CHECKPOINT_SAVE_PATH}
   --load: ${CHECKPOINT_LOAD_PATH}
   --save-interval: 250
-  --save-retain-interval: 5000
-  --dist-ckpt-strictness: log_all
 
   # Add initialization args
   --init-method-std: 0.02

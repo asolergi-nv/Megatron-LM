@@ -17,7 +17,6 @@ MODEL_ARGS:
   --use-distributed-optimizer: true
   --overlap-grad-reduce: true
   --overlap-param-gather: true
-  --no-ckpt-fully-parallel-save: true
   # Training args
   --use-mcore-models: true
   --sequence-parallel: true

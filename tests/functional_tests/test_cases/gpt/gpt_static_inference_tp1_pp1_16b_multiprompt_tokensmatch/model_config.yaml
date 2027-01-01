@@ -54,19 +54,11 @@ MODEL_ARGS:
   # Make sure the batch size is 1 so we test consecutive calls to inference covering state cleanup:
   --micro-batch-size: 1
   --inference-max-requests: 1
-  --ckpt-format: torch_dist
-  --dist-ckpt-optim-fully-reshardable: true
-  --ckpt-fully-parallel-save: true
-  --ckpt-fully-parallel-load: true
-  --ckpt-assume-constant-structure: true
-  --dist-ckpt-strictness: log_unexpected
   --bf16: true
   --attention-backend: flash
   --no-create-attention-mask-in-dataloader: true
   --num-workers: 8
   --flash-decode: true
-  --use-checkpoint-args: true
-  --no-use-tokenizer-model-from-checkpoint-args: true
   --no-load-optim: true
   --deterministic-mode: true
   --save-interval: 2000

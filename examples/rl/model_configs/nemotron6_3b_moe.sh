@@ -55,7 +55,6 @@ ENV_DEPENDENT="\
   --langrl-env-config $ENV_CONFIG "
 
 MODEL_OPTIONS="\
-  --no-use-tokenizer-model-from-checkpoint-args \
   --rl-skip-bos-token \
   --no-rl-use-sequence-packing \
   --rl-partial-rollouts \
@@ -65,7 +64,6 @@ MODEL_OPTIONS="\
   --inference-dynamic-batching-num-cuda-graphs 2 \
   --decode-only-cuda-graphs \
   --cuda-graph-impl local \
-  --use-checkpoint-args \
   --enable-experimental \
   --cross-entropy-loss-fusion \
   --cross-entropy-fusion-impl native \
@@ -103,10 +101,6 @@ MODEL_OPTIONS="\
   --tiktoken-pattern v2 \
   --tokenizer-type HuggingFaceTokenizer \
   --tokenizer-model ${TOKENIZER_MODEL} \
-  --dist-ckpt-strictness log_unexpected \
-  --ckpt-format torch_dist \
-  --ckpt-fully-parallel-save \
-  --ckpt-fully-parallel-load \
   --use-distributed-optimizer \
   --overlap-grad-reduce \
   --overlap-param-gather \

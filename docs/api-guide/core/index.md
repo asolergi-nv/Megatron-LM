@@ -17,5 +17,4 @@ Low-level API reference for core Megatron components.
 - [fusions package](fusions.md)
 - [distributed package](distributed.md)
 - [datasets package](datasets.md)
-- [dist_checkpointing package](dist_checkpointing.md)
-- [dist_checkpointing.strategies package](dist_checkpointing.strategies.md)
+- [checkpointing package](dist_checkpointing.md)

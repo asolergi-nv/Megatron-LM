@@ -86,10 +86,6 @@ MODEL_ARGS:
   --tensorboard-dir: ${TENSORBOARD_PATH}
   --save-interval: 10000
   --save: ${CHECKPOINT_SAVE_PATH}
-  --ckpt-format: torch_dist
-  --ckpt-fully-parallel-save: true
-  --ckpt-fully-parallel-load: true
-  --dist-ckpt-strictness: ignore_all
   --eval-interval: 1000
   --eval-iters: 4
   # ── Core model plumbing ───────────────────────────────────────────────────

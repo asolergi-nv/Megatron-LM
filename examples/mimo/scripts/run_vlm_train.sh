@@ -67,7 +67,6 @@ TRAINING_ARGS=(
     --min-lr 2.0e-5
     --lr-warmup-iters 150
     --lr-decay-iters 2200 
-    --auto-detect-ckpt-format
     --accumulate-allreduce-grads-in-fp32
     --model-provider llava_vlm
     --bf16

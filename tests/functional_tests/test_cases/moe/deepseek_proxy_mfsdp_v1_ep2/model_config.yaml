@@ -30,7 +30,6 @@ MODEL_ARGS:
   --outer-dp-sharding-strategy: "no_shard"
   
   --deterministic-mode: true
-  --ckpt-format: "fsdp_dtensor"
   --no-gradient-accumulation-fusion: true
 
 # Precision
@@ -125,7 +124,6 @@ MODEL_ARGS:
   --eval-interval: 200
   #--save: ${CHECKPOINT_SAVE_PATH}
   #--load: ${CHECKPOINT_LOAD_PATH}
-  #--ckpt-format: fsdp_dtensor
   --save-interval: 25
   --init-method-std: 0.02
   --log-timers-to-tensorboard: true

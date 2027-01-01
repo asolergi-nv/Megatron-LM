@@ -42,7 +42,6 @@ MODEL_ARGS:
   --deterministic-mode: true
   --no-gradient-accumulation-fusion: true
   --use-checkpoint-opt_param-scheduler: true
-  --ckpt-format: torch
   --data-cache-path: ${DATA_CACHE_PATH}
   --fp16: true
   --apply-query-key-layer-scaling: true

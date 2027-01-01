@@ -55,7 +55,6 @@ ENV_DEPENDENT="\
 # Original Qwen model uses a wrong padding_id token. unsloth tokenizer fixes it.
 MODEL_OPTIONS="\
   --calculate-per-token-loss \
-  --ckpt-format torch \
   --seq-length $MAX_SEQ_LENGTH \
   --inference-max-seq-length $MAX_SEQ_LENGTH \
   --inference-max-requests $MAX_INFERENCE_BS \

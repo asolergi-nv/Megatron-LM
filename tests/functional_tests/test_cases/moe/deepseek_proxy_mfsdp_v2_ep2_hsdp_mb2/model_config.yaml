@@ -35,7 +35,6 @@ MODEL_ARGS:
   --num-distributed-optimizer-instances: 2
   --outer-dp-sharding-strategy: "no_shard"
   --deterministic-mode: true
-  --ckpt-format: "fsdp_dtensor"
   --no-gradient-accumulation-fusion: true
   # Training args
   --use-mcore-models: true

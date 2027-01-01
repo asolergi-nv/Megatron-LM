@@ -63,7 +63,6 @@ DECODER_SEQ_LEN=3200    # Language model sequence length.
 MAX_POS_EMBED=8192
 
 OPTIONS=" \
-    --use-checkpoint-args \
     --exit-duration-in-mins 230 \
     --disable-bias-linear \
     --tokenizer-type MultimodalTokenizer \
@@ -134,7 +133,6 @@ OPTIONS=" \
     --disable-vision-class-token \
     --log-params-norm \
     --log-num-zeros-in-grad \
-    --ckpt-format torch \
     --pixel-shuffle \
     --use-tiling \
     --max-num-tiles 6 \

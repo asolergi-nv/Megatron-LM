@@ -12,7 +12,6 @@ MODEL_ARGS:
   --inference-dynamic-batching-num-cuda-graphs: 1
   --inference-dynamic-batching-unified-memory-level: 1
   --inference-dynamic-batching-buffer-size-gb: 20
-  --ckpt-format: torch_dist
   # Pin the pre-#3509 (linear) CUDA-graph sizing distribution. #3509 switched the
   # default to exponential + a mixed-prefill grid, which raised peak memory and
   # tripped this test's mem-allocated-bytes guardrail (~69GB vs ~61GB golden, +13.6%).
@@ -98,8 +97,6 @@ MODEL_ARGS:
   --grpo-entropy-term-weight: 0.0
   --langrl-env-config: tests/functional_tests/test_cases/gpt/gpt_grpo_tp4_pp1_dp2_8b_throughput/env_config.yaml
   --rl-partial-rollouts: true
-  --use-checkpoint-args: true
-  --dist-ckpt-strictness: log_unexpected
   --perform-rl-step: true
   --train-samples: 48828125
   --exit-interval: 20

@@ -85,11 +85,6 @@ MODEL_ARGS:
   --merge-file: ${DATA_PATH}/text/common_pile/v01_filtered_data/bpe/merges.txt
   --save: ${CHECKPOINT_SAVE_PATH}
   --load: ${CHECKPOINT_LOAD_PATH}
-  --ckpt-fully-parallel-load: true
-  --ckpt-format: torch_dist
-  --ckpt-assume-constant-structure: true
-  --async-save: true
-  --use-persistent-ckpt-worker: true
 TEST_TYPE: ckpt-resume
 METRICS:
   # - "iteration-time"

@@ -12,7 +12,6 @@ To use Megatron-FSDP in Megatron-LM, enable the following arguments:
 
 ```
 --use-megatron-fsdp
---ckpt-format fsdp_dtensor
 --init-model-with-meta-device
 ```
 
@@ -23,5 +22,4 @@ To use FSDP2 in Megatron-LM, enable the following arguments:
 ```
 --use-torch-fsdp2
 --no-gradient-accumulation-fusion
---ckpt-format torch_dist
 ```

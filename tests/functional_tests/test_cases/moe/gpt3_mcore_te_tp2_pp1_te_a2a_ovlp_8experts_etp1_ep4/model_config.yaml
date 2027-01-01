@@ -55,15 +55,11 @@ MODEL_ARGS:
   --overlap-moe-expert-parallel-comm: true
   --attention-softmax-in-fp32: true
   --use-mcore-models: true
-  --ckpt-format: torch_dist
-  --dist-ckpt-strictness: log_all # backward compatibility for TE changes
   --data-cache-path: ${DATA_CACHE_PATH}
   --bf16: true
   --attention-backend: unfused
   --no-bias-gelu-fusion: true
   --log-memory-to-tensorboard: true
   --exit-interval: 50
-  --async-save: true
-  --use-persistent-ckpt-worker: true
 TEST_TYPE: regular
 LAUNCHER: ft_launcher

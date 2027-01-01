@@ -39,14 +39,11 @@ ARGS=" \
   --use-mcore-models \
   --tokenizer-type TikTokenizer \
   --tokenizer-model ${TOKENIZER_MODEL} \
-  --auto-detect-ckpt-format \
   --max-tokens-to-oom 3600000 \
   --inference-max-seq-length 4096 \
   --attention-backend flash \
-  --use-checkpoint-args \
   --micro-batch-size 1 \
   --no-load-optim \
-  --no-use-tokenizer-model-from-checkpoint-args \
   --timing-log-level 2 \
   --load ${CHECKPOINT_DIR} \
   --distributed-backend nccl \
@@ -55,7 +52,6 @@ ARGS=" \
   --tensor-model-parallel-size 1 \
   --pipeline-model-parallel-size 1 \
   --deterministic-mode \
-  --ckpt-format torch_dist \
   --bf16 \
   --log-memory-to-tensorboard \
   --log-num-zeros-in-grad \
@@ -69,8 +65,6 @@ ARGS=" \
   --temperature 1.0 \
   --top_k 1 \
   --return-log-probs \
-  --dist-ckpt-strictness log_unexpected \
-  --inference-ckpt-non-strict \
   \
   --inference-dynamic-batching \
   --inference-dynamic-batching-buffer-size-gb ${BUFFER_SIZE_GB} \

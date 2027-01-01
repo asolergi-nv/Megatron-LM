@@ -56,8 +56,6 @@ MODEL_ARGS:
   # checkpoint settings
   --save-interval: 10000
   --eval-interval: 1000
-  --ckpt-format: torch_dist
-  --dist-ckpt-strictness: log_all # backward compatibility for TE changes
   --save: ${CHECKPOINT_SAVE_PATH}
   --load: ${CHECKPOINT_LOAD_PATH}
   # data settings
@@ -76,8 +74,6 @@ MODEL_ARGS:
   --log-memory-to-tensorboard: true
   # rerun settings
   --rerun-mode: validate_results
-  --async-save: true
-  --use-persistent-ckpt-worker: true
 AFTER_SCRIPT: |
   check_log() { if [[ -z $(grep -r $1 "$2" $LOG_DIR) ]]; then exit 1; else echo OK; fi }
   check_log -F "WARNING:megatron.core.rerun_state_machine:Result validation enabled"

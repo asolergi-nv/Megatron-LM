@@ -39,7 +39,6 @@ MODEL_OPTIONS="\
   --inference-max-seq-length $MAX_SEQ_LENGTH \
   --inference-max-requests $MAX_INFERENCE_BS \
   --pretrained-checkpoint $CHECKPOINT \
-  --no-use-tokenizer-model-from-checkpoint-args \
   --bf16 \
   --tensor-model-parallel-size $TP  \
   --pipeline-model-parallel-size $PP  \
@@ -78,7 +77,6 @@ MODEL_OPTIONS="\
   --attention-softmax-in-fp32 \
   --vocab-size 151936 \
   --make-vocab-size-divisible-by 128 \
-  --dist-ckpt-strictness log_unexpected \
   --qk-layernorm \
   --moe-token-dispatcher-type alltoall \
   --moe-layer-freq 1 \
@@ -92,5 +90,4 @@ MODEL_OPTIONS="\
   --clip-grad 1.0 \
   --weight-decay 0.01 \
   --no-load-optim \
-  --ckpt-format torch_dist \
   "

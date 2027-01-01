@@ -47,23 +47,15 @@ MODEL_ARGS:
   --use-distributed-optimizer: true
   --moe-router-load-balancing-type: sinkhorn
   --moe-router-topk: 1
-  --ckpt-fully-parallel-load: true
   --deterministic-mode: true
   --no-gradient-accumulation-fusion: true
   --attention-softmax-in-fp32: true
   --use-checkpoint-opt_param-scheduler: true
   --use-mcore-models: true
-  --ckpt-format: torch_dist
-  --dist-ckpt-optim-fully-reshardable: true
-  --dist-ckpt-strictness: log_all # backward compatibility for TE changes
-  --ckpt-assume-constant-structure: true
   --data-cache-path: ${DATA_CACHE_PATH}
   --bf16: true
   --disable-bias-linear: true
   --no-bias-gelu-fusion: true
   --log-memory-to-tensorboard: true
-  --async-save: true
-  --use-persistent-ckpt-worker: true
-  --verify-integrity: true
 TEST_TYPE: ckpt-resume
 LAUNCHER: ft_launcher

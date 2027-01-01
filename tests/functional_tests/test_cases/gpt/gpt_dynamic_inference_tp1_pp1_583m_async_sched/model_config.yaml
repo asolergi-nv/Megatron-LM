@@ -12,14 +12,11 @@ MODEL_ARGS:
   --use-mcore-models: true
   --tokenizer-type: TikTokenizer
   --tokenizer-model: ${CHECKPOINT_LOAD_PATH}/model/mcore_mistral/nemo_minitron-0.5b/v1/multiMixV8.gpt4o_nc_sd.500000.128k.vocab.json
-  --auto-detect-ckpt-format: true
   --max-tokens-to-oom: 3600000
   --inference-max-seq-length: 4096
   --attention-backend: flash
-  --use-checkpoint-args: true
   --micro-batch-size: 1
   --no-load-optim: true
-  --no-use-tokenizer-model-from-checkpoint-args: true
   --timing-log-level: 0
   --load: ${CHECKPOINT_LOAD_PATH}/model/mcore_mistral/nemo_minitron-0.5b/v1
   --distributed-backend: nccl
@@ -28,7 +25,6 @@ MODEL_ARGS:
   --tensor-model-parallel-size: 1
   --pipeline-model-parallel-size: 1
   --deterministic-mode: true
-  --ckpt-format: torch_dist
   --bf16: true
   --log-memory-to-tensorboard: true
   --log-num-zeros-in-grad: true
@@ -45,8 +41,6 @@ MODEL_ARGS:
   # independent of the default.
   --inference-dynamic-batching-buffer-size-gb: 20
   --inference-dynamic-batching-async-sched-mode: async
-  --dist-ckpt-strictness: log_unexpected
-  --inference-ckpt-non-strict: true # To handle the extra_state errors
   --output-path: ${INFERENCE_OUTPUT_PATH}
   --output-every-n-results: 32
   --prompt-file: ${DATA_PATH}/text/sharegpt-vicuna/filtered/processed.jsonl

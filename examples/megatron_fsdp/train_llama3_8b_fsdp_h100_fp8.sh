@@ -118,7 +118,6 @@ if [ "${USE_MEGATRON_FSDP}" = 1 ]; then
         --no-gradient-accumulation-fusion
         --calculate-per-token-loss
         --init-model-with-meta-device
-        --ckpt-format fsdp_dtensor
         --use-nccl-ub
         --fsdp-double-buffer
         --fsdp-manual-registration

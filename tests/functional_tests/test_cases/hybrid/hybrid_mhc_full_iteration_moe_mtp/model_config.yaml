@@ -60,7 +60,6 @@ MODEL_ARGS:
   --save-interval: 10000
   --eval-interval: 1000
   --eval-iters: 2
-  --ckpt-format: torch_dist
   --cuda-graph-warmup-steps: 3
   --use-fused-mhc: true
   --te-rng-tracker: true

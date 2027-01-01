@@ -243,15 +243,9 @@ On a 2T-parameter internal MoE model (Internal-2T; 8K sequences, PP1, MBS1, Muon
 
 > **Takeaway:** near-flat weak scaling — **98.2% efficiency from 4,096 → 12,288 GPUs**, reaching **13.0 model EFLOP/s**.
 
-### 1.8 Native distributed checkpointing (DCP)
+### 1.8 Checkpointing
 
-**GTP_remat + DCP is straightforward:**
-- Reuses the existing checkpoint stack rather than adding a parallel one. GTP_remat-sharded weights *and* distributed-optimizer state save/load through the standard PyTorch / Mcore `torch_dist` sharded checkpoint, with **no GTP_remat-specific format or call path** and a tiny code footprint (one new helper + one helper made GTP_remat-aware).
-- Checkpoints **reshard freely** across different `(TP, GTP_remat, EGTP_remat, DP, PP)` topologies — including a different GTP_remat/EGTP_remat size — with no offline conversion.
-
-See [§3.3 Distributed checkpointing (DCP)](#33-distributed-checkpointing-dcp) for details.
-
----
+The native training checkpointer does not yet support GTP.
 
 ## 2. Usage
 
@@ -322,7 +316,6 @@ backward GEMM. Mechanism and mixed-recipe (MXFP8-override) handling: §1.3 → *
 **Other constraints** (checked at startup):
 
 - `--ddp-average-in-collective` must be off (the default; §3.2).
-- `--ckpt-format` must be `torch` or `torch_dist`. The distributed-optimizer fully-reshardable mem-efficient checkpoint mode is unsupported.
 - `num_distributed_optimizer_instances` must be 1 (§3.2).
 - `NCCL_PROTO=Simple` triggers a performance warning; GTP prefers `LL128` or `LL`.
 
@@ -513,8 +506,8 @@ This example assumes each NVLink domain can accommodate a 64-rank weight-shardin
 group. Use rank ordering with TP as the innermost axis and PP as the outermost axis,
 and place each weight-sharding group entirely within one NVLink domain.
 
-GTP sequence sharding requires Megatron DDP and `--ckpt-format torch_dist`;
-dynamic CP and FSDP are unsupported. The `dp_balanced` sequence-packing scheduler
+GTP sequence sharding requires Megatron DDP.
+Dynamic CP and FSDP are unsupported. The `dp_balanced` sequence-packing scheduler
 is supported without `--context-parallel-size` on top of the sequence shards, or
 with it when the sequence shards span the whole GTP_remat group, as in the example
 above. Otherwise raise `--tensor-parallel-num-sequence-shards` first.
@@ -713,74 +706,9 @@ The DP collective only covers the replicate axis; the gtp_remat axis is complete
 
 > **Single distopt instance with GTP_remat.** GTP_remat currently requires `num_distributed_optimizer_instances == 1` (asserted in `parallel_state.py`): partial-distopt sharding of the data domain would need gtp_remat-aware sizing. The dist-opt grad-stats group is therefore the full world.
 
-### 3.3 Distributed checkpointing (DCP)
+### 3.3 Checkpointing
 
-![GTP_remat + DCP save/load reshard for a TP2×GTP2 weight](../../images/generalized_tensor_parallel/0612_gtp_dcp_tp2gtp2_save_load.png)
-
-GTP_remat supports **PyTorch / Mcore sharded distributed checkpointing** (`--ckpt-format torch_dist`, the `megatron.core.dist_checkpointing` `ShardedTensor` / `ShardedObject` format) for **both model weights and distributed-optimizer state**. Checkpoints are **fully resharding-capable**: a checkpoint saved at one `(TP, GTP_remat, EGTP_remat, DP, PP)` topology can be loaded at a *different* one — including a different GTP_remat/EGTP_remat size — without an offline conversion step.
-
-Consistent with §3.2, GTP_remat stays *loosely coupled* to the checkpoint stack: there is **no GTP_remat-specific checkpoint format or call path**. The shared `make_sharded_tensors_for_checkpoint` helper became GTP_remat-aware and **delegates internally** to a GTP_remat variant only when the `state_dict` actually contains a `GTPShardedParam` (a no-op otherwise), so call sites are unchanged and non-GTP_remat runs are byte-identical.
-
-**Save-side call workflow.** The diagram traces a save from `model.sharded_state_dict()` to the final `ShardedTensor` / `ShardedObject` entries. GTP_remat touches only two helpers:
-
-- `make_sharded_tensors_for_checkpoint_with_gtp_remat` (new, `generalized_tensor_parallelism.py`) sets `replica_id` for tensors that GTP_remat replicates.
-- `make_tp_sharded_tensor_for_checkpoint` (`core/utils.py`) adds the GTP_remat offsets for sharded weights.
-
-![GTP_remat + DCP checkpoint-save call workflow](../../images/generalized_tensor_parallel/0613_gtp_dcp_save_call_workflow.png)
-
-**How a GTP_remat weight is described to DCP.** GTP_remat always shards `out_features` (axis 0). The helper layers that GTP_remat split onto the existing TP offsets in the `ShardedTensor`, so the global tensor DCP sees is the *full, unsharded* weight:
-
-| Weight kind | TP axis | Emitted axis-0 offset | Other axis |
-|-------------|---------|------------------------|------------|
-| Column-parallel (qkv, fc1) | 0 (same as GTP_remat) | composite `(tp_rank·gtp_remat + gtp_rank, tp·gtp_remat)` | — |
-| Row-parallel (proj, fc2) | 1 | GTP_remat-only `(gtp_rank, gtp_remat)` | TP offset on axis 1 |
-| No TP (GTP_remat-only) | – | `(gtp_rank, gtp_remat)` | — |
-
-Because the offsets reconstruct the global shape, the checkpoint is independent of the save-time grid. On load, DCP reads each rank's `[offset : offset+local]` slice from that global and re-tiles it onto the new grid — e.g. `TP1×GTP2`, `TP2×GTP4`, or a DP change.
-
-**replica_id.** GTP_remat peers hold *distinct* shards (not replicas), so they're disambiguated by their offsets; `replica_id`'s DP coordinate is the GTP_remat-*excluded* replicate rank (one elected writer per shard, per replicate group). **Replicated** tensors that live alongside GTP_remat weights (LayerNorm γ/β, biases, `_extra_state` objects) would otherwise collide across GTP_remat peers, so the helper folds `gtp_rank` into their `replica_id` — exactly one peer is then elected DCP writer per key.
-
-**`_extra_state`.** This is TransformerEngine's per-module **FP8 calibration state** — for delayed-scaling recipes it holds the `recipe`, the forward/backward `scale` tensors and `amax_history` buffers, plus picklable `extra_fp8_variables`; for BF16 (non-FP8) runs it is an empty tensor. Because it is a pickled byte blob rather than a tensor with a meaningful shape, it is emitted as a `ShardedObject` (via `make_sharded_object_for_checkpoint`), not a `ShardedTensor`. Its amax/scale statistics are *per-tensor globals* for the **full** weight (amax is reduced across the FP8 group), so every GTP_remat peer carries an identical copy — which is exactly why it takes the replicated path above, with `gtp_rank` folded into its `replica_id`.
-
-**Alignment padding & cross-topology reshard.** When `_gtp_slice_one_param` pads `out_features` to a multiple of `gtp_remat_size · pad_for_alignment`, the saved global describes the *padded* shape. At load, `grant_shape_mismatch_for_gtp_padding` compares each tensor's on-disk shape with the expected one and sets `allow_shape_mismatch` only when the difference is valid GTP padding. A different padded size (new topology, or a non-GTP load of a GTP checkpoint) then loads: the unpadded data overlaps and the tail pad rows are zeros (§3.7 covers how that padding is laid out per rank).
-
-> Note: the SSM `in_proj` weights — Mamba's (`mamba_mixer.py`, split `[z|x|B|C|dt]`) and gated-delta-product's (`gated_delta_product.py`, split householder-major into `z|V*|K*|Q|b*|a`) — are a special case: they are saved as split chunks whose boundaries do not line up with the GTP_remat slice boundaries, under the pad-stripped TP-local global shapes a non-GTP_remat run uses, so they need no `allow_shape_mismatch` and the checkpoint matches a non-GTP_remat run byte-for-byte.
->
-> - **Gated-delta-product** saves, on each GTP_remat rank, the piece of every chunk that the rank's own rows cover, as views of its shard at their offsets within the chunk (uneven shards, which DCP stores as-is); pad rows are not saved, and the load-side merge rebuilds the padded shard. No rank materializes the full tensor.
-> - **Mamba** still **all-gathers its GTP_remat shards** back to the TP-local size and strips the pad before splitting, so every GTP_remat rank briefly holds the full `in_proj` weight of every layer while a save is staged.
->
-> On **load**, GDP rebuilds only the local shard and zero-fills its padding. Mamba concatenates the
-> TP-local chunks, re-pads, then slices by GTP_remat rank. With `gtp_remat_size == 1`, neither path
-> needs GTP padding or slicing.
->
-> **GDP padding-only ranks:** a zero-element `LocalNonpersistentObject` preserves the factory key
-> and device through load preprocessing. The merge function restores a zero-filled shard. **Padding
-> and the placeholder are never saved.**
->
-> ```text
-> Example (TP=1): unsharded in_proj.weight = [61,760 rows, 10,240 columns]
-> 64 GTP ranks (0-63), sharded along rows; alignment = 32 rows per shard
-> Rows per shard = ceil(61,760 / (64 * 32)) * 32 = 992
-> Padded shape: [63,488, 10,240] --> each rank: [992, 10,240]
->
-> SAVE (tail ranks shown; ranks 0-61 contain only real rows)
->   Rank 62: [256 real | 736 pad] --> save only 256 real rows
->   Rank 63: [      992 pad    ] --> local placeholder --> discarded; no rows saved
->
-> LOAD
->   Rank 62: checkpoint chunks --> copy 256 real rows + zero-fill 736 pad rows
->   Rank 63: load-side factory --> [local placeholder] --> preserve key/device
->                                                              |
->                                                              v
->                                                  merge: allocate local shard
->                                                       [992 zero rows]
->
->   The load-side factory creates the placeholder locally; it is not read from disk.
-> ```
-
-**Optimizer state.** The distributed optimizer's master/moment `ShardedObject`s are keyed by `dp_group_idx`. Under GTP_remat/EGTP_remat each peer owns a *different* master shard (the optimizer shards over the gtp_remat/egtp_remat-**excluded** replicate group), so the index is taken from the gtp_remat/egtp_remat-**merged** model-parallel group (`mp_group` for dense, `expt_tp_pp_with_egtp_remat_group` for expert) — giving every peer a distinct key while replicate-group ranks remain true replicas under that key.
-
-**Pre-save forced param-sync.** Before a save (and around any `disable_forward_pre_hook(param_sync=True)`, e.g. pre-eval), the training loop force-syncs DDP params. `force_param_sync` / `disable_forward_pre_hook` first call `optimizer.prepare_model_params_for_param_sync()`, which copies the FP32 masters into the DDP param buffer, so the sync's `_post_param_sync` copy-back re-quantizes each native-FP8 weight — GTP_remat shards included — from up-to-date masters instead of stale grad scratch under the MXFP8 grad-buffer all-gather. The copy-back therefore writes the correct MXFP8 shard, so the forced sync leaves GTP_remat's self-gathered weight intact and does not perturb the next iteration's loss — no GTP-specific preservation is needed.
+GTP training currently requires checkpointing to be disabled.
 
 ### 3.4 Prefetch-chain construction and its design assumptions
 

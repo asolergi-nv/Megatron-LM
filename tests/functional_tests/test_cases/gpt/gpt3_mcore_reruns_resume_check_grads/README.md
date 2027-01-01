@@ -5,15 +5,7 @@
 this behavior by setting adam's b1, b2 to 0, so each step will override the previous adam 
 state. The gradients for the previous step are stored in adam's first momentum 
 state. Make sure to include `--adam-beta1: 0.0` and `--adam-beta2: 0.0`.
-* script for comparing grads is currently (2025/09/16) tuned to some degree for
-GPT models. The key thing that has to change with other models is the logic for 
-determining which layers are row parallel linear. Those layers are sharded 
-differently and need a different reshaping function to compare between the
-non-model-parallel base case and the model parallel case. The script is located
-currently in `tests/functional_tests/python_test_utils/test_optimizer_grads_match.py`.
-* The test script currently relies on the older optimizer 
-checkpoint format. For now make sure to add 
-`--dist-ckpt-save-pre-mcore-014: true` to your test runs.
+* The comparison reads each per-parameter Adam first moment at its global shape through DCP.
 * You should disable randomization such as dropout which would have different
 patterns with a single global batch and/or model/data parallel shards of the 
 features.

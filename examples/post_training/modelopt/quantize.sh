@@ -8,7 +8,7 @@ source "${SCRIPT_DIR}/conf/arguments.sh"
 # Extra arguments of this script
 MLM_DEFAULT_ARGS="
     --distributed-timeout-minutes 30 \
-    --finetune --auto-detect-ckpt-format \
+    --finetune \
     --sequence-parallel \
 "
 

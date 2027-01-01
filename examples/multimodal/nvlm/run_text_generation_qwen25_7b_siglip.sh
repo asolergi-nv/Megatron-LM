@@ -58,7 +58,6 @@ do
         --attention-softmax-in-fp32 \
         --transformer-impl transformer_engine \
         --use-te \
-        --use-checkpoint-args \
         --normalization RMSNorm \
         --norm-epsilon 1e-06 \
         --language-model-type=qwen2.5_7B \
@@ -106,6 +105,5 @@ do
         --task ${TASK} \
         ${EXTRA_ARGS} \
         --special-tokens "<image>" "<img>" "</img>" \
-        --vision-model-type siglip \
-        --ckpt-format torch
+        --vision-model-type siglip
 done

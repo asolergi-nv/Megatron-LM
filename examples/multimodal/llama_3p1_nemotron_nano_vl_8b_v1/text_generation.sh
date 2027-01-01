@@ -98,7 +98,6 @@ do
         --attention-softmax-in-fp32 \
         --transformer-impl transformer_engine \
         --use-te \
-        --use-checkpoint-args \
         --normalization RMSNorm \
         --language-model-type=llama3.1_8b \
         --untie-embeddings-and-output-weights \
@@ -148,7 +147,6 @@ do
         --vision-model-type radio \
         --num-frames ${NUM_FRAMES} \
         --special-tokens "<image>" "<img>" "</img>" "<quad>" "</quad>" "<ref>" "</ref>" "<box>" "</box>" \
-        --ckpt-format torch \
         --image-tag-type internvl \
         --disable-vision-class-token \
         --force-system-message \

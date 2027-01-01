@@ -76,7 +76,6 @@ if [[ $USE_TILING -eq 1 ]]; then
 fi
 
 OPTIONS=" \
-    --use-checkpoint-args \
     --disable-bias-linear \
     --tokenizer-type MultimodalTokenizer \
     --tokenizer-model meta-llama/Llama-3.1-8B-Instruct \
@@ -149,7 +148,6 @@ OPTIONS=" \
     --tokenizer-prompt-format llama3p1 \
     --use-loss-scaling \
     ${SPECIAL_TOKENS} \
-    --ckpt-format torch \
     --image-tag-type internvl \
     --force-system-message \
     --disable-vision-class-token \

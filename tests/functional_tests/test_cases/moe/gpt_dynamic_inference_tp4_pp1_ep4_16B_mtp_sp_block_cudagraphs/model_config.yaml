@@ -10,10 +10,8 @@
 # This is a small self-contained proxy: a tiny DeepSeek-style MoE model with an
 # MTP layer, whose (randomly-initialized) checkpoint is staged at
 # model/mtp_proxy_moe_pyt in the CI artifacts tree. That checkpoint was produced
-# by a 1-step mock-data pretrain (pretrain_gpt.py --mock-data --mtp-num-layers 1
-# --ckpt-format torch_dist --save) at world size 4 (TP4/PP1/EP4/ETP1); torch_dist
-# is parallelism-agnostic on load, so this test reloads it at world size 8 (DP2,
-# weights replicated). Because the weights are random, the golden values are
+# by a one-step mock-data pretrain with one MTP layer, TP4, EP4 and ETP1.
+# This test reloads it with DP2. Because the weights are random, the golden values are
 # arbitrary-but-deterministic: the test guards that the MTP + sequence-parallel +
 # block-CUDA-graph inference code path runs and stays bit-reproducible, not that
 # the model produces meaningful text. The arch args below MUST stay in lockstep
@@ -85,19 +83,11 @@ MODEL_ARGS:
   --te-rng-tracker: true
   --inference-rng-tracker: true
   --moe-pad-experts-for-cuda-graph-inference: true
-  --ckpt-format: torch_dist
-  --ckpt-fully-parallel-save: true
-  --ckpt-fully-parallel-load: true
-  --ckpt-assume-constant-structure: true
-  --dist-ckpt-strictness: log_all
   --bf16: true
   --attention-backend: flash
   --no-create-attention-mask-in-dataloader: true
   --num-workers: 8
-  --use-checkpoint-args: true
-  --no-use-tokenizer-model-from-checkpoint-args: true
   --no-load-optim: true
-  --inference-ckpt-non-strict: true
   --deterministic-mode: true
   --save-interval: 2000
   --temperature: 1.0

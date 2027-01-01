@@ -136,17 +136,7 @@ MODEL_ARGS:
   # Checkpointing args
   --save: ${CHECKPOINT_SAVE_PATH}
   --load: ${CHECKPOINT_LOAD_PATH}
-  --ckpt-format: torch_dist
-  --ckpt-fully-parallel-save: true
-  --ckpt-fully-parallel-load: true
-  --ckpt-assume-constant-structure: true
-  --dist-ckpt-strictness: log_all
-  --async-save: true
-  --async-strategy: nvrx
-  --async-ckpt-use-cpu-shm: true
-  --use-persistent-ckpt-worker: true
   --save-interval: 200
-  --save-retain-interval: 2000
 
   # Validation args
   --eval-interval: 100

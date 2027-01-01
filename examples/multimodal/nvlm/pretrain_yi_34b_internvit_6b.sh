@@ -128,8 +128,6 @@ OPTIONS=" \
     --allow-missing-vision-projection-checkpoint \
     --disable-vision-class-token \
     --use-te \
-    --use-checkpoint-args \
-    --ckpt-format torch \
     --pixel-shuffle \
     --image-tag-type nvlm
     "

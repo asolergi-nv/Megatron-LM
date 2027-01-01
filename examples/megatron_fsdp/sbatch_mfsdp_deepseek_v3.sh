@@ -116,11 +116,9 @@ PRETRAIN_ARGS=(
     --mtp-loss-scaling-factor 0.1
     --eval-iters 32
     --eval-interval 100
-    --auto-detect-ckpt-format
     --load ${OUTPUT_PATH}/checkpoints
     --save ${OUTPUT_PATH}/checkpoints
     --save-interval 100
-    --dist-ckpt-strictness log_all
     --init-method-std 0.02
     --log-timers-to-tensorboard
     --log-memory-to-tensorboard
@@ -145,7 +143,6 @@ if [ "${USE_MEGATRON_FSDP}" = 1 ]; then
         --use-distributed-optimizer
         --calculate-per-token-loss
         --init-model-with-meta-device
-        --ckpt-format fsdp_dtensor
         --fsdp-double-buffer
         --use-nccl-ub
         --megatron-fsdp-grad-comm-dtype bf16

@@ -15,7 +15,6 @@ MODEL_ARGS:
   --inference-dynamic-batching-num-cuda-graphs: 1
   --inference-dynamic-batching-unified-memory-level: 1
   --inference-dynamic-batching-buffer-size-gb: 20
-  --ckpt-format: torch_dist
   --seq-length: 1024
   --inference-max-seq-length: 1024
   --load: ${CHECKPOINT_LOAD_PATH}/model/qwen3-8b-dist
@@ -87,8 +86,6 @@ MODEL_ARGS:
   --langrl-env-config: tests/functional_tests/test_cases/gpt/gpt_grpo_basic_function/env_config.yaml
   --rl-partial-rollouts: true
   --rl-generation-lag: 0
-  --use-checkpoint-args: true
-  --dist-ckpt-strictness: log_unexpected
   --perform-rl-step: true
   --train-samples: 48828125
   --exit-interval: 3

@@ -9,6 +9,8 @@
 
 # Offline Logits Knowledge Distillation
 
+> Teacher export is disabled because it relied on the retired asynchronous checkpoint worker. Student training can still read existing caches.
+
 Offline logits knowledge distillation (KD) trains a student model against a teacher's
 cached top-K token log-probabilities instead of running the teacher live. A separate
 teacher run saves top-K log-probs to disk once; any number of later student runs stream

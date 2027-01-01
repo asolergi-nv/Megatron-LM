@@ -9,7 +9,6 @@ source "${SCRIPT_DIR}/conf/arguments.sh"
 MLM_DEFAULT_ARGS="
     --distributed-timeout-minutes 60 \
     --finetune \
-    --auto-detect-ckpt-format \
 "
 
 if [ -z ${MLM_MODEL_SAVE} ]; then

@@ -65,12 +65,9 @@ BEFORE_SCRIPT: |
     --attention-backend fused \
     --disable-gloo-process-groups \
     --no-create-attention-mask-in-dataloader \
-    --ckpt-format torch_dist \
-    --ckpt-fully-parallel-load \
     --load ${MODEL_BF16_CKPT} \
     --save ${PTQ_QUANTIZED_CKPT} \
     --finetune \
-    --auto-detect-ckpt-format \
     --distributed-timeout-minutes 30 \
     --export-quant-cfg MAMBA_MOE_NVFP4_CONSERVATIVE_CFG \
     --calib-dataset-path-or-name cnn_dailymail \
@@ -83,7 +80,6 @@ MODEL_ARGS:
   # KD teacher/config
   #--export-default-te-spec: true   # TODO(aanoosheh): undo once TE fix is released
   --export-kd-teacher-load: ${MODEL_BF16_CKPT}
-  --auto-detect-ckpt-format: true
   --finetune: true
   # Architecture
   --hidden-size: 1216
@@ -135,10 +131,6 @@ MODEL_ARGS:
   --ddp-num-buckets: 8
   --override-opt_param-scheduler: true
   --num-workers: 1
-  --ckpt-format: torch_dist
-  --ckpt-fully-parallel-save: true
-  --ckpt-fully-parallel-load: true
-  --ckpt-assume-constant-structure: true
   # Training
   --micro-batch-size: 1
   --global-batch-size: 8

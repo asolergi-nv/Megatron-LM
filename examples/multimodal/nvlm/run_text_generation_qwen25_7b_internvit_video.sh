@@ -75,7 +75,6 @@ do
         --attention-softmax-in-fp32 \
         --transformer-impl transformer_engine \
         --use-te \
-        --use-checkpoint-args \
         --normalization RMSNorm \
         --norm-epsilon 1e-06 \
         --language-model-type=qwen2.5_7B \
@@ -124,6 +123,5 @@ do
         ${EXTRA_ARGS} \
         --special-tokens "<image>" "<img>" "</img>" \
         --vision-model-type internvit \
-        --num-frames ${NUM_FRAMES} \
-        --ckpt-format torch
+        --num-frames ${NUM_FRAMES}
 done

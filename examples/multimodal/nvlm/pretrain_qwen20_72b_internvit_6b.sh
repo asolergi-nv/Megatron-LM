@@ -58,7 +58,6 @@ MAX_POS_EMBED=512
 
 
 OPTIONS=" \
-    --use-checkpoint-args \
     --exit-duration-in-mins 230 \
     --disable-bias-linear \
     --tokenizer-type MultimodalTokenizer \
@@ -131,7 +130,6 @@ OPTIONS=" \
     --disable-vision-class-token \
     --log-params-norm \
     --log-num-zeros-in-grad \
-    --ckpt-format torch \
     --pixel-shuffle \
     --image-tag-type nvlm
 "

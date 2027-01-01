@@ -49,16 +49,11 @@ MODEL_ARGS:
   --deterministic-mode: true
   --no-gradient-accumulation-fusion: true
   --use-mcore-models: true
-  --ckpt-format: torch_dist
-  --dist-ckpt-optim-fully-reshardable: true
-  --dist-ckpt-strictness: log_all # backward compatibility for TE changes
   --data-cache-path: ${DATA_CACHE_PATH}
   --bf16: true
   --attention-backend: unfused
   --disable-bias-linear: true
   --no-bias-gelu-fusion: true
   --log-memory-to-tensorboard: true
-  --async-save: true
-  --use-persistent-ckpt-worker: true
 TEST_TYPE: regular
 LAUNCHER: ft_launcher

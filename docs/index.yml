@@ -213,13 +213,9 @@ navigation:
               - page: "datasets package"
                 path: ./api-guide/core/datasets.md
                 slug: datasets
-              - section: "distcheckpointing package"
+              - page: "checkpointing package"
                 path: ./api-guide/core/dist_checkpointing.md
                 slug: dist-checkpointing
-                contents:
-                  - page: "distcheckpointing.strategies package"
-                    path: ./api-guide/core/dist_checkpointing.strategies.md
-                    slug: dist-checkpointing-strategies
           - section: "Internal Utilities"
             path: ./api-guide/internal/index.md
             slug: internal

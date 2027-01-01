@@ -15,7 +15,7 @@ GPT:
   - megatron/core/models/gpt/**
 
 Dist-Ckpt:
-  - megatron/core/dist_checkpointing
+  - megatron/core/checkpointing
 
 Dist-Opt:
   - megatron/core/optimizer/distrib_optimizer

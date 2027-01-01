@@ -13,7 +13,6 @@ export HF_DATASETS_CACHE="/tmp/hf_datasets_cache"
 MLM_DEFAULT_ARGS=" \
     --modelopt-enabled \
     --distributed-timeout-minutes 60 \
-    --auto-detect-ckpt-format \
 "
 
 

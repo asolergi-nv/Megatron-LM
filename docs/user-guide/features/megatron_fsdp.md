@@ -146,17 +146,9 @@ Megatron-FSDP is deeply integrated into Megatron-Core. To enable FSDP (where opt
 # Train models in Megatron-LM using Megatron-FSDP.
 --use-megatron-fsdp
 --data-parallel-sharding-strategy {no_shard, optim, optim_grads, optim_grads_params}
---ckpt-format fsdp_dtensor
 ```
 
-> ℹ️ Loading a `fsdp_dtensor` checkpoint raises an error if the checkpoint cannot supply
-> every model weight the model asks for. Unlike `torch_dist`, the default
-> `--dist-ckpt-strictness assume_ok_unexpected` behaves like `raise_unexpected` for this
-> format, because Torch DCP skips absent weights silently and leaves them at their
-> initialized values, which surfaces as a convergence regression rather than a crash.
-> Weights that the checkpoint holds but a rank's model does not ask for — sharded experts,
-> for example — are always fine. Pass `--dist-ckpt-strictness ignore_all` to opt out, or
-> `--finetune` when loading only part of the model is the intent.
+> Megatron-LM’s training checkpointer does not yet support FSDP.
 
 Complete Llama-8B and DeepSeek-V3 training scripts using Megatron-FSDP with recommended settings can be found in [Megatron-LM/examples/megatron_fsdp](https://github.com/NVIDIA/Megatron-LM/tree/main/examples/megatron_fsdp).
 
@@ -254,90 +246,11 @@ def load_model_and_optimizer_state_dict(state_dict):
     optimizer.load_state_dict(state_dict["optimizer"])
 ```
 
-### 🔁 Checkpoint Conversion
-
-Megatron-FSDP checkpointing supports [PyTorch Distributed Checkpoint (DCP)](https://docs.pytorch.org/docs/stable/distributed.checkpoint.html). In Megatron-LM, this is the `--ckpt-format fsdp_dtensor` checkpointing format.
-
-#### Converting Torch DCP to Torch Save (Non-Distributed) Checkpoints
-
-> **Security warning:** In PyTorch 2.14.1 and 2.15.0, `torch_save_to_dcp`
-> and the `torch_to_dcp` CLI mode load checkpoints with `weights_only=False`.
-> A malicious checkpoint can execute arbitrary code during conversion
-> ([CVE-2026-136433](https://www.zerodayinitiative.com/advisories/ZDI-26-1059/)).
-> Use these conversions only with checkpoints from trusted sources whose
-> provenance and integrity you have verified. Converting the output to
-> SafeTensors afterward does not protect the initial load.
-
-PyTorch has utilities to convert Torch DCP checkpoints to and from regular Torch checkpoints:
-```shell
-python -m torch.distributed.checkpoint.format_utils --help
-usage: format_utils.py [-h] {torch_to_dcp,dcp_to_torch} src dst
-
-positional arguments:
-  {torch_to_dcp,dcp_to_torch}
-                        Conversion mode
-  src                   Path to the source model
-  dst                   Path to the destination model
-
-options:
-  -h, --help            show this help message and exit
-```
-For example:
-```shell
-python -m torch.distributed.checkpoint.format_utils dcp_to_torch dcp_ckpt/ torch_ckpt.pt
-```
-or:
-```python
-from torch.distributed.checkpoint.format_utils import (
-    dcp_to_torch_save,
-    torch_save_to_dcp,
-)
-
-# Convert DCP model checkpoint to torch.save format.
-dcp_to_torch_save(CHECKPOINT_DIR, TORCH_SAVE_CHECKPOINT_PATH)
-
-# Convert torch.save model checkpoint back to DCP format.
-torch_save_to_dcp(TORCH_SAVE_CHECKPOINT_PATH, f"{CHECKPOINT_DIR}_new")
-```
-Torch Save checkpoints can then be converted into HuggingFace SafeTensors or other checkpoint formats for distribution.
-
-> ℹ️ Megatron-FSDP checkpoints have a `module.` prefix pre-pended to all model parameter names in the state dictionary, and converting a Torch Save checkpoint to a Megatron-FSDP Torch DCP checkpoint requires testing. Work-in-progress!
-
-#### Converting N-D Parallel (`torch_dist`) to Megatron-FSDP (`fsdp_dtensor`) Checkpoints
-
-As a pre-requisite for checkpoint conversion, dump the parameter group mapping when training with 3D-parallel (DDP, TP, PP) and/or EP:
-
-```bash
---dump-param-to-param-group-map /path/to/param_to_param_group_map
-```
-
-and convert the map to a `param_to_param_group_map.json` JSON file in the `/path/to/param_to_param_group_map` directory:
-
-```bash
-python tools/checkpoint/checkpoint_inspector.py print-torch-dcp-in-json /path/to/param_to_param_group_map
-```
-
-> ℹ️ If you already have a `torch_dist` checkpoint, simply specify the `--dump-param-to-param-group-map /path/to/param_to_param_group_map` flag and run a trivial training or checkpointing experiment to create the `param_to_param_group_map` you need without full pretraining.
-
-Finally, convert your `torch_dist` checkpoint to the `fsdp_dtensor` format using the `param_to_param_group_map.json`:
-
-```bash
-torchrun --nproc_per_node=8 --nnodes=1 \
-    tools/checkpoint/checkpoint_inspector.py \
-    convert-torch-dist-to-fsdp-dtensor (--swiglu) \     # --swiglu for specific models.
-    /path/to/input_torch_dist_checkpoint/ \
-    /path/to/output_fsdp_dtensor_checkpoint/ \
-    --param-to-param-group-map-json /path/to/param_to_param_group_map.json
-```
-
-> ℹ️ For multi-node conversion tasks, please refer to the DeepSeek-V3 example script (`sbatch_checkpoint_convert.sh`) in [Megatron-LM/examples/megatron_fsdp](https://github.com/NVIDIA/Megatron-LM/tree/main/examples/megatron_fsdp).
-
 ## Megatron-FSDP Feature Guide & API
 
 | Optimization | Description | `Megatron-Core` Config | `fully_shard` Config |
 |--------------|-------------|----------------------|----------------------|
 | **Megatron-FSDP** | Use Megatron-FSDP in Megatron-LM. |  `--use-megatron-fsdp` | `fully_shard_model(module)` |
-| **Megatron-FSDP Checkpointing** | Save and load un-even DTensor checkpoints using [Torch Distributed Checkpoint (DCP)](https://docs.pytorch.org/docs/stable/distributed.checkpoint.html). | `--ckpt-format fsdp_dtensor` | `preproc_state_dict_for_dcp_ckpt=True` |
 | **Meta Device Initialization** | Megatron-FSDP initializes a meta-initialized model to the CUDA device in shards to avoid OOM on large models. Requires implementation of `Module.reset_parameters()` for per-Module sharded initialization. | `--init-model-with-meta-device` | `init_model_with_meta_device=True` |
 | **Distributed Optimizer** | Megatron-FSDP uses Megatron-Core's `DistributedOptimizer`. Automatically set when using Megatron-FSDP. | `--use-distributed-optimizer` | `fully_shard_optimizer(optimizer)` |
 

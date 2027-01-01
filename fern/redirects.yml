@@ -33,7 +33,7 @@ redirects:
   - source: '/:dir(megatron\-core)/developer-guide/latest/api-guide/core/dist_checkpointing.html'
     destination: /megatron/api-guide/core/dist-checkpointing
   - source: '/:dir(megatron\-core)/developer-guide/latest/api-guide/core/dist_checkpointing.strategies.html'
-    destination: /megatron/api-guide/core/dist-checkpointing/dist-checkpointing-strategies
+    destination: /megatron/api-guide/core/dist-checkpointing
   - source: '/:dir(megatron\-core)/developer-guide/latest/api-guide/core/distributed.html'
     destination: /megatron/api-guide/core/distributed
   - source: '/:dir(megatron\-core)/developer-guide/latest/api-guide/core/fusions.html'
@@ -196,7 +196,7 @@ redirects:
   - source: '/:dir(megatron\-core)/developer-guide/nightly/api-guide/core/dist_checkpointing.html'
     destination: /megatron/nightly/api-guide/core/dist-checkpointing
   - source: '/:dir(megatron\-core)/developer-guide/nightly/api-guide/core/dist_checkpointing.strategies.html'
-    destination: /megatron/nightly/api-guide/core/dist-checkpointing/dist-checkpointing-strategies
+    destination: /megatron/nightly/api-guide/core/dist-checkpointing
   - source: '/:dir(megatron\-core)/developer-guide/nightly/api-guide/core/distributed.html'
     destination: /megatron/nightly/api-guide/core/distributed
   - source: '/:dir(megatron\-core)/developer-guide/nightly/api-guide/core/fusions.html'

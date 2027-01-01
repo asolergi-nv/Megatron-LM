@@ -45,7 +45,6 @@ Shard model parameters, gradients, and optimizer states across GPUs to reduce me
 ```
 --use-megatron-fsdp
 --data-parallel-sharding-strategy optim_grads_params
---ckpt-format fsdp_dtensor
 --init-model-with-meta-device
 ```
 

@@ -152,9 +152,7 @@ OPTIONS=" \
     --dataloader-save ${FINETUNE_DIR}/dataloader \
     --disable-vision-class-token \
     --use-te \
-    --ckpt-format torch \
     --num-frames 32 \
-    --use-checkpoint-args \
     --image-tag-type internvl \
     --recompute-granularity full \
     --recompute-method block \

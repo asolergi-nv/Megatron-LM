@@ -35,7 +35,6 @@ ENV_DEPENDENT="\
 
 # Model configuration based on MegatronBridge run_config.yaml
 MODEL_OPTIONS="\
-  --ckpt-format torch_dist \
   --seq-length $MAX_SEQ_LENGTH \
   --inference-max-seq-length $MAX_SEQ_LENGTH \
   --inference-max-requests $MAX_INFERENCE_BS \

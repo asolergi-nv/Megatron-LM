@@ -74,7 +74,6 @@ ENV_DEPENDENT="\
 
 MODEL_OPTIONS="\
   --disable-bias-linear \
-  --ckpt-format torch_dist \
   --seq-length $MAX_SEQ_LENGTH \
   --inference-max-seq-length $MAX_SEQ_LENGTH \
   --inference-max-requests $MAX_INFERENCE_BS \

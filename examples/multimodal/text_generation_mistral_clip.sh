@@ -60,7 +60,6 @@ do
         --use-flash-attn \
         --transformer-impl transformer_engine \
         --use-te \
-        --use-checkpoint-args \
         --normalization RMSNorm \
         --language-model-type mistral_7b \
         --untie-embeddings-and-output-weights \
@@ -104,6 +103,5 @@ do
         --gt-path ${GROUNDTRUTH_PATH} \
         --task ${TASK} \
         --disable-vision-class-token \
-        --num-frames ${NUM_FRAMES} \
-        --ckpt-format torch
+        --num-frames ${NUM_FRAMES}
 done

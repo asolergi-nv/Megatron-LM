@@ -131,7 +131,6 @@ OPTIONS=" \
     ${EXTRA_ARGS} \
     --disable-vision-class-token \
     --use-te \
-    --ckpt-format torch \
     --pixel-shuffle \
     --use-tiling \
     --max-num-tiles 6 \

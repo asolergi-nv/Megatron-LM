@@ -78,10 +78,8 @@ MODEL_ARGS:
   --eval-interval: 200
   # Add checkpointing args
   --finetune: true
-  --auto-detect-ckpt-format: true
   --load: ${CHECKPOINT_LOAD_PATH}
   --save: ${CHECKPOINT_SAVE_PATH}
-  --no-ckpt-fully-parallel-save: true
   --save-interval: 200
   # Add initialization args
   --init-method-std: 0.008
@@ -100,7 +98,6 @@ MODEL_ARGS:
   --wandb-save-dir: ${WANDB_SAVE_PATH}
   # Add mixed precision args
   --bf16: true
-  --dist-ckpt-strictness: log_all # backward compatibility for TE changes
   --exit-interval: 200
 METRICS:
   - "iteration-time"

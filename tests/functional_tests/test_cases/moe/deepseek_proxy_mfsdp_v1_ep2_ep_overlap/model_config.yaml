@@ -28,7 +28,6 @@ MODEL_ARGS:
   --data-parallel-sharding-strategy: "optim_grads_params"
   --outer-dp-sharding-strategy: "no_shard"
   --deterministic-mode: true
-  --ckpt-format: "fsdp_dtensor"
   --no-gradient-accumulation-fusion: true
   --megatron-fsdp-main-params-dtype: fp32
   --megatron-fsdp-main-grads-dtype: fp32
@@ -115,7 +114,6 @@ MODEL_ARGS:
   --eval-interval: 200
   #--save: ${CHECKPOINT_SAVE_PATH}
   #--load: ${CHECKPOINT_LOAD_PATH}
-  #--ckpt-format: fsdp_dtensor
   --save-interval: 25
   --init-method-std: 0.02
   --log-timers-to-tensorboard: true

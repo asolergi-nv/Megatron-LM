@@ -48,13 +48,11 @@ MODEL_ARGS:
   --moe-router-dtype: fp32
   --moe-ffn-hidden-size: 1024
   --moe-grouped-gemm: true
-  --ckpt-fully-parallel-load: true
   --deterministic-mode: true
   --no-gradient-accumulation-fusion: true
   --attention-softmax-in-fp32: true
   --use-checkpoint-opt_param-scheduler: true
   --use-mcore-models: true
-  --ckpt-format: torch_dist
   --data-cache-path: ${DATA_CACHE_PATH}
   --bf16: true
   --no-bias-gelu-fusion: true
@@ -63,8 +61,6 @@ MODEL_ARGS:
   --muon-momentum: 0.9
   --muon-extra-scale-factor: 0.2
   --muon-scale-mode: spectral
-  --async-save: true
-  --use-persistent-ckpt-worker: true
   --use-distributed-optimizer: true
   --layer-wise-param-layout: compact
 TEST_TYPE: ckpt-resume

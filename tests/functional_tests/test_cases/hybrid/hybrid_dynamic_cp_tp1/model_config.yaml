@@ -74,7 +74,6 @@ MODEL_ARGS:
   --save-interval: 10000
   --eval-interval: 1000
   --eval-iters: 0
-  --ckpt-format: torch_dist
 TEST_TYPE: regular
 METRICS:
   - lm loss

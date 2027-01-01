@@ -51,7 +51,6 @@ MODEL_ARGS:
   --sequence-parallel: true
   --deterministic-mode: true
   --attention-softmax-in-fp32: true
-  --ckpt-format: torch
   --attention-backend: unfused
   --log-memory-to-tensorboard: true
 TEST_TYPE: regular

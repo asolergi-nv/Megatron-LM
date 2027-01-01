@@ -68,9 +68,6 @@ optionally alongside the additional following arguments:
 --export-kd-teacher-model-config <path-to-teacher-model-config-file>
 ```
 
-> NOTE: If the teacher checkpoint happens to be in a different format from the student's (whose format is specified via `--ckpt-format`), it can
-be distinguished separately using the additional flag `--export-kd-teacher-ckpt-format`.
-
 ## Distillation API and design
 
 Knowledge Distillation is done via the [NVIDIA Model Optimizer library](https://github.com/NVIDIA/Model-Optimizer).

@@ -138,9 +138,6 @@ MODEL_ARGS:
   --save: ${CHECKPOINT_SAVE_PATH}
   --load: ${CHECKPOINT_LOAD_PATH}
   --save-interval: 50
-  --ckpt-format: torch_dist
-  --ckpt-assume-constant-structure: true
-  --dist-ckpt-strictness: log_all
 
   # Validation and functional metrics.
   --eval-interval: 500

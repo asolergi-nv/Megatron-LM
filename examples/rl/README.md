@@ -91,7 +91,6 @@ MICRO_BATCH_SIZE=1
 MAX_SEQ_LENGTH=11999
 
 MODEL_OPTIONS="\
-  --ckpt-format torch \
   --seq-length $MAX_SEQ_LENGTH \
   --inference-max-seq-length $MAX_SEQ_LENGTH \
   --inference-max-requests $MAX_INFERENCE_BS \

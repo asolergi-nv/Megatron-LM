@@ -19,12 +19,7 @@ MODEL_ARGS:
   --tokenizer-type: HuggingFaceTokenizer
   --tokenizer-model: unsloth/gpt-oss-20b-BF16
   --load: ${CHECKPOINT_LOAD_PATH}/model/openai_gpt-oss-20b/v1
-  --auto-detect-ckpt-format: true
-  --ckpt-format: torch_dist
   --no-load-optim: true
-  --no-use-tokenizer-model-from-checkpoint-args: true
-  --dist-ckpt-strictness: log_unexpected
-  --inference-ckpt-non-strict: true
 
   # Parallelism — must match converted checkpoint (TP2 * PP2 * EP2 = 8 GPUs)
   --tensor-model-parallel-size: 2

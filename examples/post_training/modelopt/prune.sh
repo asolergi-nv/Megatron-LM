@@ -13,7 +13,7 @@ fi
 # Extra arguments of this script
 MLM_DEFAULT_ARGS="
     --distributed-timeout-minutes 30 \
-    --finetune --auto-detect-ckpt-format \
+    --finetune \
     --no-gradient-accumulation-fusion \
     --export-default-te-spec
 "
